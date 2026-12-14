@@ -2,7 +2,10 @@ use std::{collections::HashSet, ops::Range};
 
 use anyhow::Context;
 use buffers::ByteBuf;
-use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
+use librqbit_core::{
+    constants::CHUNK_SIZE,
+    lengths::{ChunkInfo, Lengths, ValidPieceIndex},
+};
 use peer_binary_protocol::Piece;
 use tracing::{debug, trace};
 
@@ -485,6 +488,47 @@ impl ChunkTracker {
         true
     }
 
+    /// Forget that `chunks` of a piece arrived, because the storage let them go: a part
+    /// of a piece, where [`Self::drop_pieces`] lets go of all of it. The piece is not had
+    /// any more, the rest of its chunks stay, and whoever wants it again fetches what is
+    /// missing. Returns false, with nothing changed, for a piece that is being dropped or
+    /// hash-checked. The caller answers for nobody reading or writing those chunks.
+    pub fn forget_chunks(
+        &mut self,
+        file_infos: &FileInfos,
+        index: ValidPieceIndex,
+        chunks: &Range<u32>,
+    ) -> bool {
+        let id = index.get() as usize;
+        let have = self.have.as_slice()[id];
+        if self.reclaim.is_none()
+            || self.is_releasing(index)
+            || (!have && self.is_piece_fully_downloaded(index))
+        {
+            return false;
+        }
+        let all = self.lengths.chunk_range(index);
+        let start = (all.start + chunks.start as usize).min(all.end);
+        let end = (all.start + chunks.end as usize).min(all.end);
+        if let Some(bits) = self.chunk_status.get_mut(start..end) {
+            bits.fill(false);
+        }
+        if have && start < end {
+            self.have.as_slice_mut().set(id, false);
+            let len = self.lengths.piece_length(index) as u64;
+            self.hns.have_bytes -= len;
+            // A dropped piece a stream brought back is still not one anybody else wants.
+            if !self.is_piece_dropped(index) {
+                self.queue_pieces.set(id, true);
+                if self.selected[id] {
+                    self.hns.needed_bytes += len;
+                }
+            }
+            self.add_to_per_file_bytes(file_infos, index, |slot, in_file| slot - in_file);
+        }
+        true
+    }
+
     // Returns true if the piece was dropped and is now wanted again.
     fn undrop_piece(&mut self, index: ValidPieceIndex) -> bool {
         let id = index.get() as usize;
@@ -622,6 +666,24 @@ impl ChunkTracker {
             }
             None => 0,
         }
+    }
+
+    /// How many bytes from `offset` in `piece` have arrived without a gap, up to
+    /// `limit`: what a responsive stream may read of a piece that is not whole yet.
+    pub(crate) fn arrived_run(&self, piece: ValidPieceIndex, offset: u32, limit: u32) -> u32 {
+        let Some(chunks) = self.chunk_status.get(self.lengths.chunk_range(piece)) else {
+            return 0;
+        };
+        let first = offset / CHUNK_SIZE;
+        let last = offset.saturating_add(limit.max(1) - 1) / CHUNK_SIZE;
+        let mut at = first;
+        while at <= last && chunks.get(at as usize).is_some_and(|bit| *bit) {
+            at += 1;
+        }
+        (at * CHUNK_SIZE)
+            .min(self.lengths.piece_length(piece))
+            .saturating_sub(offset)
+            .min(limit)
     }
 
     /// Which chunks of `claim` within `piece` are still to be fetched, as

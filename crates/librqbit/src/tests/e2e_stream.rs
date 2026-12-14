@@ -234,6 +234,7 @@ async fn a_stream_opened_in_the_background_is_one() -> anyhow::Result<()> {
             crate::FileStreamOptions {
                 lookahead_bytes: 2048,
                 background: true,
+                responsive: false,
             },
         )
         .await?;
