@@ -47,6 +47,15 @@ impl ReadBuf {
         }
     }
 
+    /// What has been read and not parsed yet, leaving the buffer empty.
+    pub fn take_unread(&mut self) -> Vec<u8> {
+        let (first, second) = as_slices!(self);
+        let out = [first, second].concat();
+        self.start = 0;
+        self.len = 0;
+        out
+    }
+
     // Read the BT handshake.
     // This MUST be run as the first operation on the buffer.
     //

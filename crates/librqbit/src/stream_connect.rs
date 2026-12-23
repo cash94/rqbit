@@ -12,7 +12,7 @@ use crate::{
     vectored_traits::AsyncReadVectoredIntoCompat,
 };
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ConnectionKind {
     #[serde(rename = "tcp")]
     Tcp,
@@ -137,7 +137,24 @@ pub(crate) struct StreamConnector {
     ipv4_only: bool,
     /// Peers that took us only encrypted (MSE): dialled encrypted first next time.
     mse_peers: parking_lot::Mutex<std::collections::HashSet<SocketAddr>>,
+    dials: std::sync::atomic::AtomicUsize,
 }
+
+/// One dial in this many tries uTP before TCP: introductions through NATs (BEP 55) work
+/// only over uTP connections, and with TCP always first there would be hardly any.
+const UTP_FIRST_EVERY: usize = 4;
+
+/// What the transport that is not preferred waits before it is tried too.
+const SECOND_TRANSPORT_DELAY: Duration = Duration::from_secs(1);
+
+/// The uTP socket sends a SYN once, so a lost one -- and the first one through a NAT
+/// usually is -- takes a new attempt.
+const UTP_SYN_WAITS: [Duration; 4] = [
+    Duration::from_millis(1000),
+    Duration::from_millis(1500),
+    Duration::from_millis(2000),
+    Duration::from_millis(2500),
+];
 
 impl StreamConnector {
     pub async fn new(config: StreamConnectorArgs) -> anyhow::Result<Self> {
@@ -163,6 +180,7 @@ impl StreamConnector {
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
             mse_peers: Default::default(),
+            dials: Default::default(),
         })
     }
 
@@ -224,6 +242,42 @@ impl StreamConnector {
         &self.stats
     }
 
+    /// The port uTP dials leave from, if uTP is on.
+    pub fn utp_port(&self) -> Option<u16> {
+        self.utp_socket.as_ref().map(|s| s.bind_addr().port())
+    }
+
+    async fn utp_connect(
+        &self,
+        sock: &Arc<UtpSocketUdp>,
+        addr: SocketAddr,
+    ) -> std::result::Result<librqbit_utp::UtpStream, librqbit_utp::Error> {
+        self.with_stat(ConnectionKind::Utp, addr.is_ipv6(), async {
+            for wait in UTP_SYN_WAITS {
+                if let Ok(r) = tokio::time::timeout(wait, sock.connect(addr)).await {
+                    return r;
+                }
+            }
+            sock.connect(addr).await
+        })
+        .await
+    }
+
+    /// Over uTP and nothing else: how a peer behind a NAT is reached when a third peer
+    /// introduces us (BEP 55).
+    pub async fn connect_utp(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
+        let sock = self.utp_socket.as_ref().ok_or(Error::ConnectDisabled)?;
+        let (r, w) = self
+            .utp_connect(sock, addr)
+            .await
+            .map_err(Error::UtpConnect)?
+            .split();
+        Ok((ConnectionKind::Utp, Box::new(r), Box::new(w)))
+    }
+
     pub async fn connect(
         &self,
         addr: SocketAddr,
@@ -255,10 +309,25 @@ impl StreamConnector {
         }
 
         // Try to connect over TCP first. If in 1 second we haven't connected, try uTP also (if configured).
-        // Whoever connects first wins.
+        // Whoever connects first wins. Some dials go the other way round: UTP_FIRST_EVERY.
+        let utp_first = self.enable_tcp
+            && self.utp_socket.is_some()
+            && self
+                .dials
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % UTP_FIRST_EVERY
+                == UTP_FIRST_EVERY - 1;
+        let utp_failed_notify = tokio::sync::Notify::new();
+
         let tcp_connect = async {
             if !self.enable_tcp {
                 return Ok(None);
+            }
+            if utp_first {
+                tokio::select! {
+                    _ = utp_failed_notify.notified() => {},
+                    _ = tokio::time::sleep(SECOND_TRANSPORT_DELAY) => {}
+                }
             }
             let conn = self.tcp_connect(addr).await?;
             debug!(?addr, "connected over TCP");
@@ -274,17 +343,15 @@ impl StreamConnector {
             };
 
             // Give TCP priority as it's more mature and simpler.
-            if self.enable_tcp {
+            if self.enable_tcp && !utp_first {
                 // wait until either 1 second has passed or TCP failed.
                 tokio::select! {
                     _ = tcp_failed_notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(SECOND_TRANSPORT_DELAY) => {}
                 }
             }
 
-            let conn = self
-                .with_stat(ConnectionKind::Utp, addr.is_ipv6(), sock.connect(addr))
-                .await?;
+            let conn = self.utp_connect(sock, addr).await?;
 
             debug!(?addr, "connected over uTP");
             Ok(Some(conn))
@@ -331,9 +398,11 @@ impl StreamConnector {
                         },
                         Ok(None) => {
                             utp_err = Some(None);
+                            utp_failed_notify.notify_waiters();
                         }
                         Err(e) => {
                             utp_err = Some(Some(e));
+                            utp_failed_notify.notify_waiters();
                         }
                     }
                 },

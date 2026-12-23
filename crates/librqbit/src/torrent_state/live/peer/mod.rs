@@ -41,7 +41,12 @@ pub(crate) struct Peer {
     /// the task instead. Replaced by the next dial; a stale one left by a dial that has
     /// already finished is harmless, since only a `Connecting` entry is ever cancelled.
     pub(crate) dial_cancel: Option<CancellationToken>,
+    /// Peers that named this one in PEX as reachable through a NAT (BEP 55): one of them
+    /// can introduce us if a dial fails. The latest last, at most [`MAX_RELAYS`].
+    pub(crate) relays: Vec<SocketAddr>,
 }
+
+const MAX_RELAYS: usize = 4;
 
 impl Peer {
     pub fn new_live_for_incoming_connection(
@@ -61,6 +66,7 @@ impl Peer {
             stats: Default::default(),
             outgoing_address: None,
             dial_cancel: None,
+            relays: Vec::new(),
         }
     }
 
@@ -76,6 +82,7 @@ impl Peer {
             stats: Default::default(),
             outgoing_address: Some(addr),
             dial_cancel: None,
+            relays: Vec::new(),
         }
     }
 
@@ -86,7 +93,16 @@ impl Peer {
             stats: Default::default(),
             state: Default::default(),
             dial_cancel: None,
+            relays: Vec::new(),
         }
+    }
+
+    pub(crate) fn add_relay(&mut self, relay: SocketAddr) {
+        self.relays.retain(|r| *r != relay);
+        if self.relays.len() >= MAX_RELAYS {
+            self.relays.remove(0);
+        }
+        self.relays.push(relay);
     }
 
     pub(crate) fn reconnect_not_needed_peer(
@@ -239,18 +255,31 @@ impl Peer {
         tx: PeerTx,
         counters: &PeerStates,
         connection_kind: ConnectionKind,
+        over_our_dial: bool,
     ) -> Result<(), IncomingConnectionResult> {
-        if matches!(&self.state, PeerState::Connecting(..) | PeerState::Live(..)) {
-            return Err(IncomingConnectionResult::AlreadyActive);
+        match &self.state {
+            PeerState::Connecting(..) if over_our_dial => {
+                // The task dialling sees that the entry is no longer its own.
+                if let Some(c) = self.dial_cancel.take() {
+                    c.cancel();
+                }
+            }
+            PeerState::Connecting(..) | PeerState::Live(..) => {
+                return Err(IncomingConnectionResult::AlreadyActive);
+            }
+            PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {}
         }
         match self.take_state(counters) {
-            PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
+            PeerState::Connecting(..)
+            | PeerState::Queued
+            | PeerState::Dead
+            | PeerState::NotNeeded => {
                 self.set_state(
                     PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind)),
                     counters,
                 );
             }
-            PeerState::Connecting(..) | PeerState::Live(..) => unreachable!(),
+            PeerState::Live(..) => unreachable!(),
         }
         Ok(())
     }
@@ -402,6 +431,9 @@ pub(crate) struct LivePeerState {
     pub tx: PeerTx,
 
     pub connection_kind: ConnectionKind,
+
+    /// The peer said it speaks ut_holepunch (BEP 55).
+    pub supports_holepunch: bool,
 }
 
 impl LivePeerState {
@@ -424,6 +456,7 @@ impl LivePeerState {
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
+            supports_holepunch: false,
         }
     }
 

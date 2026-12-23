@@ -18,7 +18,7 @@ use crate::{
     bitv_factory::{BitVFactory, NonPersistentBitVFactory},
     create_torrent,
     create_torrent_file::CreateTorrentResult,
-    dht_utils::{ReadMetainfoResult, read_metainfo_from_peer_receiver},
+    dht_utils::{IncomingPeers, ReadMetainfoResult, read_metainfo_from_peer_receiver},
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig},
     listen::{Accept, ListenerOptions},
@@ -68,7 +68,7 @@ use parking_lot::RwLock;
 use peer_binary_protocol::Handshake;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc::UnboundedSender};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
 use tracker_comms::{TrackerComms, UdpTrackerClient};
@@ -112,6 +112,8 @@ pub struct Session {
     pub(crate) db: RwLock<SessionDatabase>,
     /// Peer sources and tracker answers, per info hash: [`Self::torrent_discovery`].
     discovery: RwLock<HashMap<Id20, Arc<crate::peer_sources::TorrentDiscovery>>>,
+    /// Magnets without metadata yet, and where the peers dialling us for them go.
+    pending_magnets: RwLock<HashMap<Id20, UnboundedSender<CheckedIncomingConnection>>>,
     next_id: AtomicUsize,
     pub(crate) bitv_factory: Arc<dyn BitVFactory>,
     spawner: BlockingSpawner,
@@ -613,6 +615,31 @@ pub(crate) struct CheckedIncomingConnection {
     pub writer: BoxAsyncWrite,
     pub read_buf: ReadBuf,
     pub handshake: Handshake,
+    /// Our handshake went out already: the peer gave us the metadata of a magnet over
+    /// this connection.
+    pub greeted: bool,
+}
+
+/// Keeps a magnet's place in [`Session::pending_magnets`].
+struct PendingMagnet {
+    session: Weak<Session>,
+    info_hash: Id20,
+    tx: UnboundedSender<CheckedIncomingConnection>,
+}
+
+impl Drop for PendingMagnet {
+    fn drop(&mut self) {
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        let mut g = session.pending_magnets.write();
+        // The same magnet added twice: the place is the later one's.
+        if g.get(&self.info_hash)
+            .is_some_and(|tx| tx.same_channel(&self.tx))
+        {
+            g.remove(&self.info_hash);
+        }
+    }
 }
 
 struct InternalAddResult {
@@ -860,7 +887,15 @@ impl Session {
                 Some(listen) if listen.enable_upnp_port_forwarding => listen
                     .announce_port
                     .map(|port| {
-                        librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device.clone())
+                        librqbit_upnp::UpnpPortForwarder::new(
+                            vec![port],
+                            Some(librqbit_upnp::UpnpPortForwarderOptions {
+                                // uTP is over UDP, on the same port.
+                                udp: listen.utp_socket.is_some(),
+                                ..Default::default()
+                            }),
+                            bind_device.clone(),
+                        )
                     })
                     .transpose()?,
                 _ => None,
@@ -868,6 +903,7 @@ impl Session {
 
             let session = Arc::new(Self {
                 discovery: Default::default(),
+                pending_magnets: Default::default(),
                 port_forwarding: port_forwarder.as_ref().map(|f| f.subscribe()),
                 persistence,
                 bitv_factory,
@@ -1007,7 +1043,7 @@ impl Session {
         kind: ConnectionKind,
         mut reader: BoxAsyncReadVectored,
         mut writer: BoxAsyncWrite,
-    ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
+    ) -> anyhow::Result<Option<(Arc<TorrentStateLive>, CheckedIncomingConnection)>> {
         let (rwtimeout, own_peer_id) = {
             let this = session.upgrade().context("session is dead")?;
             let rwtimeout = this
@@ -1064,7 +1100,9 @@ impl Session {
                 let db = this.db.read();
                 db.torrents
                     .values()
-                    .map(|t| (mse::req2_hash(&t.info_hash()), t.info_hash()))
+                    .map(|t| t.info_hash())
+                    .chain(this.pending_magnets.read().keys().copied())
+                    .map(|h| (mse::req2_hash(&h), h))
                     .collect()
             };
             let (e, _) = mse::accept(
@@ -1097,41 +1135,52 @@ impl Session {
             bail!("seems like we are connecting to ourselves, ignoring");
         }
 
-        let (id, torrent) = session
-            .upgrade()
-            .context("session is dead")?
-            .db
-            .read()
-            .torrents
-            .iter()
-            .find(|(_, t)| t.info_hash() == h.info_hash)
-            .map(|(id, t)| (*id, t.clone()))
-            .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
-
-        {
+        let (torrent, pending) = {
             let this = session.upgrade().context("session is dead")?;
+            let torrent = this
+                .db
+                .read()
+                .torrents
+                .iter()
+                .find(|(_, t)| t.info_hash() == h.info_hash)
+                .map(|(id, t)| (*id, t.clone()));
+            let pending = if torrent.is_none() {
+                this.pending_magnets.read().get(&h.info_hash).cloned()
+            } else {
+                None
+            };
+            if torrent.is_none() && pending.is_none() {
+                bail!("didn't find a matching torrent {:?}", h.info_hash);
+            }
             let d = this.discovery_for(h.info_hash);
             d.note(crate::peer_sources::PeerSource::Incoming, addr);
             if encrypted {
                 d.note_encrypted(true);
             }
-        }
+            (torrent, pending)
+        };
+        let checked = CheckedIncomingConnection {
+            addr,
+            reader,
+            writer,
+            kind,
+            handshake: h,
+            read_buf,
+            greeted: false,
+        };
+        let Some((id, torrent)) = torrent else {
+            // A magnet still looking for its metadata: this peer may have it.
+            if let Some(tx) = pending {
+                let _ = tx.send(checked);
+            }
+            return Ok(None);
+        };
         let live = torrent
             .live_wait_initializing(Duration::from_secs(5))
             .await
             .with_context(|| format!("torrent {id} is not live, ignoring connection"))?;
 
-        Ok((
-            live,
-            CheckedIncomingConnection {
-                addr,
-                reader,
-                writer,
-                kind,
-                handshake: h,
-                read_buf,
-            },
-        ))
+        Ok(Some((live, checked)))
     }
 
     async fn task_listener<A: Accept>(
@@ -1171,7 +1220,7 @@ impl Session {
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
+                Some(Ok(Some((live, checked)))) = futs.next(), if !futs.is_empty() => {
                     let (addr, kind) = (checked.addr, checked.kind);
                     if let Err(e) = live.add_incoming_peer(checked) {
                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
@@ -1438,6 +1487,7 @@ impl Session {
         };
 
         let mut seen_peers = Vec::new();
+        let mut incoming = None;
 
         let (metadata, peer_rx) = {
             match metadata {
@@ -1452,9 +1502,32 @@ impl Session {
                     let peer_rx = make_peer_rx().context(
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
+                    // Held until the torrent is in the session, so that whoever dials us
+                    // for it is never turned away.
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    self.pending_magnets.write().insert(info_hash, tx.clone());
+                    let pending = PendingMagnet {
+                        session: Arc::downgrade(self),
+                        info_hash,
+                        tx,
+                    };
+                    let mut incoming_peers = IncomingPeers::new(
+                        Some(rx),
+                        self.peer_id,
+                        info_hash,
+                        self.announce_port,
+                        self.client_name_and_version.clone(),
+                    );
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(
+                            info_hash,
+                            peer_rx,
+                            &trackers,
+                            opts.peer_opts,
+                            &mut incoming_peers,
+                        )
                         .await?;
+                    incoming = Some((incoming_peers, pending));
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
                     // while resolving the magnet.
@@ -1640,6 +1713,7 @@ impl Session {
             }
         }
 
+        let incoming = incoming.map(|(peers, _pending)| peers);
         let _e = managed_torrent.shared.span.clone().entered();
 
         // On the intent the torrent was built with, not on `opts.paused`: the handle has
@@ -1649,6 +1723,24 @@ impl Session {
         managed_torrent
             .start_as_intended(peer_rx)
             .context("error starting torrent")?;
+
+        if let Some(incoming) = incoming {
+            let torrent = managed_torrent.clone();
+            self.spawn(
+                debug_span!(parent: self.rs(), "magnet_incoming_peers", id),
+                "magnet_incoming_peers",
+                async move {
+                    if let Some(live) = torrent
+                        .live_wait_initializing(Duration::from_secs(10))
+                        .await
+                    {
+                        drop(torrent);
+                        incoming.hand_over(live).await;
+                    }
+                    Ok(())
+                },
+            );
+        }
 
         if let Some(name) = metadata.info.name() {
             info!(?name, "added torrent");
@@ -1926,6 +2018,7 @@ impl Session {
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
+        incoming: &mut IncomingPeers,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
             self.peer_id,
@@ -1935,6 +2028,7 @@ impl Session {
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),
+            incoming,
         )
         .await
         {

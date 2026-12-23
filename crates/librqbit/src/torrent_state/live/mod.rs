@@ -74,6 +74,9 @@ use peer_binary_protocol::{
     extended::{
         self, ExtendedMessage,
         handshake::ExtendedHandshake,
+        ut_holepunch::{
+            ERR_NO_SELF, ERR_NO_SUPPORT, ERR_NOT_CONNECTED, HolepunchKind, UtHolepunch,
+        },
         ut_metadata::{UtMetadata, UtMetadataData},
         ut_pex::UtPex,
     },
@@ -319,6 +322,11 @@ pub struct TorrentStateLive {
     // cap un-parks, and the ones a reselection makes interesting again. The adder drains
     // this one first. See `reconnect_all_not_needed_peers`.
     peer_requeue_tx: UnboundedSender<SocketAddr>,
+    // The queue between those two: peers never dialled that another peer says it has
+    // reached. Most of what trackers and the DHT name is gone or behind a NAT.
+    peer_likely_tx: UnboundedSender<SocketAddr>,
+    /// Dials through NATs this minute: see [`Self::punch`].
+    punches: Mutex<BringForward>,
 
     finished_notify: Notify,
     new_pieces_notify: Notify,
@@ -370,6 +378,7 @@ impl TorrentStateLive {
     ) -> anyhow::Result<Arc<Self>> {
         let (peer_queue_tx, peer_queue_rx) = unbounded_channel();
         let (peer_requeue_tx, peer_requeue_rx) = unbounded_channel();
+        let (peer_likely_tx, peer_likely_rx) = unbounded_channel();
         let session = paused
             .shared
             .session
@@ -446,6 +455,8 @@ impl TorrentStateLive {
             culprits: Default::default(),
             peer_queue_tx,
             peer_requeue_tx,
+            peer_likely_tx,
+            punches: Mutex::new(BringForward::default()),
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
@@ -499,7 +510,7 @@ impl TorrentStateLive {
             format!("[{}]peer_adder", state.shared.id),
             state
                 .clone()
-                .task_peer_adder(peer_queue_rx, peer_requeue_rx),
+                .task_peer_adder(peer_queue_rx, peer_likely_rx, peer_requeue_rx),
         );
 
         state.spawn(
@@ -542,6 +553,19 @@ impl TorrentStateLive {
             return Ok(AddIncomingPeerResult::ConcurrencyLimitReached);
         };
 
+        // Both of us dialled at once, as BEP 55 has it: the two ends must keep the same
+        // connection, so the one with the lower port keeps its own dial (libtorrent's rule).
+        let over_our_dial = checked_peer.kind == ConnectionKind::Utp
+            && self.shared.connector.utp_port().is_some_and(|ours| {
+                match ours.cmp(&checked_peer.addr.port()) {
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => {
+                        checked_peer.handshake.peer_id.0 > self.shared.peer_id.0
+                    }
+                }
+            });
+
         let counters = match self.peers.states.entry(checked_peer.addr) {
             Entry::Occupied(mut occ) => {
                 let peer = occ.get_mut();
@@ -550,6 +574,7 @@ impl TorrentStateLive {
                     tx.clone(),
                     &self.peers,
                     checked_peer.kind,
+                    over_our_dial,
                 ) {
                     match e {
                         peer::IncomingConnectionResult::AlreadyActive => {
@@ -670,6 +695,7 @@ impl TorrentStateLive {
             first_message_received: AtomicBool::new(false),
             cancel_token,
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
+            punching: false,
         }
     }
 
@@ -747,11 +773,15 @@ impl TorrentStateLive {
         tx: PeerTx,
         counters: Arc<AtomicPeerCounters>,
         dial_cancel: CancellationToken,
+        punching: bool,
     ) -> crate::Result<()> {
         let state = self;
-        let handler = state.new_peer_handler(addr, false, tx, counters, dial_cancel);
+        let mut handler = state.new_peer_handler(addr, false, tx, counters, dial_cancel);
+        handler.punching = punching;
         let _token_guard = handler.cancel_token.clone().drop_guard();
-        let peer_connection = state.new_peer_connection(addr, &handler);
+        let peer_connection = state
+            .new_peer_connection(addr, &handler)
+            .with_utp_only(punching);
         let requester = aframe!(
             handler
                 .task_peer_chunk_requester()
@@ -840,26 +870,28 @@ impl TorrentStateLive {
     async fn task_peer_adder(
         self: Arc<Self>,
         mut peer_queue_rx: UnboundedReceiver<SocketAddr>,
+        mut peer_likely_rx: UnboundedReceiver<SocketAddr>,
         mut peer_requeue_rx: UnboundedReceiver<SocketAddr>,
     ) -> crate::Result<()> {
         let state = self;
         // A guess taken off the queue that no slot was free to dial. It waits here rather
         // than going back on the queue, which would put it behind everything named since.
-        let mut in_hand: Option<SocketAddr> = None;
+        let mut in_hand: Option<(SocketAddr, DialRank)> = None;
         loop {
             // Peers we have already talked to go first. A raised cap asks for every peer
             // the lowered one parked, and those are the proven ones -- at the back of a
             // queue holding whatever the trackers and the DHT named while the cap was low,
             // they would be dialled minutes after the app came back to the foreground.
-            let (addr, is_proven) = match in_hand.take() {
-                Some(addr) => (addr, false),
+            let (addr, rank) = match in_hand.take() {
+                Some(held) => held,
                 None => {
-                    let (addr, is_proven) = tokio::select! {
+                    let (addr, rank) = tokio::select! {
                         biased;
-                        addr = peer_requeue_rx.recv() => (addr, true),
-                        addr = peer_queue_rx.recv() => (addr, false),
+                        addr = peer_requeue_rx.recv() => (addr, DialRank::Proven),
+                        addr = peer_likely_rx.recv() => (addr, DialRank::Likely),
+                        addr = peer_queue_rx.recv() => (addr, DialRank::Guess),
                     };
-                    (addr.ok_or(Error::TorrentIsNotLive)?, is_proven)
+                    (addr.ok_or(Error::TorrentIsNotLive)?, rank)
                 }
             };
 
@@ -895,19 +927,23 @@ impl TorrentStateLive {
             // A guess picked up before that wait has no claim on the slot over them: let one
             // of them have it and keep the guess for the next. A proven peer keeps the slot
             // it waited for, so the order they were asked back in is the order they go out.
-            let addr = if is_proven {
-                addr
-            } else {
-                match peer_requeue_rx.try_recv() {
-                    Ok(proven) => {
-                        in_hand = Some(addr);
-                        if !state.worth_dialling(&session, proven) {
-                            continue;
-                        }
-                        proven
+            let better = match rank {
+                DialRank::Proven => None,
+                DialRank::Likely => peer_requeue_rx.try_recv().ok(),
+                DialRank::Guess => peer_requeue_rx
+                    .try_recv()
+                    .or_else(|_| peer_likely_rx.try_recv())
+                    .ok(),
+            };
+            let addr = match better {
+                Some(better) => {
+                    in_hand = Some((addr, rank));
+                    if !state.worth_dialling(&session, better) {
+                        continue;
                     }
-                    Err(_) => addr,
+                    better
                 }
+                None => addr,
             };
             // Claim the table slot under the same permit, before the spawn. A cap lowered
             // in between would find this peer neither `Live` nor `Connecting`, rank it as
@@ -934,7 +970,8 @@ impl TorrentStateLive {
                     rx,
                     tx,
                     counters,
-                    dial_cancel
+                    dial_cancel,
+                    false
                 )),
             );
         }
@@ -1069,6 +1106,112 @@ impl TorrentStateLive {
             .ok()
             .ok_or(Error::TorrentIsNotLive)?;
         Ok(true)
+    }
+
+    /// [`Self::add_peer_if_not_seen`] for an address `relay` named in PEX. A peer that
+    /// somebody has reached is dialled before the guesses, and one that takes holepunch
+    /// is remembered with who can introduce us to it.
+    fn add_peer_from_pex(
+        &self,
+        addr: SocketAddr,
+        flags: u8,
+        relay: SocketAddr,
+    ) -> crate::Result<()> {
+        if flags & PEX_REACHABLE != 0 && self.peers.add_if_not_seen(addr).is_some() {
+            self.peer_likely_tx
+                .send(addr)
+                .ok()
+                .ok_or(Error::TorrentIsNotLive)?;
+        } else {
+            self.add_peer_if_not_seen(addr)?;
+        }
+        if flags & PEX_HOLEPUNCH != 0 {
+            self.peers
+                .with_peer_mut(addr, "add_relay", |p| p.add_relay(relay));
+        }
+        Ok(())
+    }
+
+    /// Ask a peer connected to both of us to introduce us to `addr`, which we could not
+    /// dial (BEP 55). Only over uTP: the introduction names the port we are seen from,
+    /// and it is over uTP that this is the port the other end can dial.
+    fn ask_for_introduction(&self, addr: SocketAddr, relays: &[SocketAddr]) {
+        for relay in relays.iter().rev() {
+            let tx = self
+                .peers
+                .with_live(*relay, |live| {
+                    (live.supports_holepunch && live.connection_kind == ConnectionKind::Utp)
+                        .then(|| live.tx.clone())
+                })
+                .flatten();
+            if let Some(tx) = tx
+                && tx
+                    .send(WriterRequest::UtHolepunch(UtHolepunch {
+                        kind: HolepunchKind::Rendezvous,
+                        addr,
+                    }))
+                    .is_ok()
+            {
+                debug!(peer = %addr, %relay, "asked for an introduction through a NAT");
+                return;
+            }
+        }
+    }
+
+    /// Dial `addr` over uTP right now: a peer has introduced us, and `addr` is dialling us
+    /// at the same time, each opening the way through its own NAT for the other.
+    fn punch(self: &Arc<Self>, addr: SocketAddr) {
+        // The address is whatever the peer says it is.
+        if !self.punches.lock().take(PUNCHES_PER_MINUTE) {
+            debug!(peer = %addr, "too many introductions this minute");
+            return;
+        }
+        let Some(session) = self.shared.session.upgrade() else {
+            return;
+        };
+        if self.shared.connector.utp_port().is_none()
+            || self.live_full()
+            || !self.worth_dialling(&session, addr)
+        {
+            return;
+        }
+        let state = self.clone();
+        self.spawn(
+            debug_span!(parent: self.shared.span.clone(), "punch", peer = ?addr),
+            format!("[{}][addr={addr}]punch", self.shared.id),
+            async move {
+                let Ok(permit) =
+                    tokio::time::timeout(PUNCH_PERMIT_TIMEOUT, PeerPermit::acquire(&state)).await
+                else {
+                    return Ok(());
+                };
+                let permit = permit?;
+                if state.peers.add_if_not_seen(addr).is_none() {
+                    state.peers.with_peer_mut(addr, "punch", |peer| {
+                        if matches!(peer.get_state(), PeerState::Dead) {
+                            peer.stats.retry_taken();
+                            // The sleep its death spawned finds this and does nothing.
+                            peer.stats.retry_generation =
+                                peer.stats.retry_generation.wrapping_add(1);
+                            peer.set_state(PeerState::Queued, &state.peers);
+                        }
+                    });
+                }
+                let dial_cancel = state.cancellation_token.child_token();
+                // Connected, or being dialled already: that dial opens the way too.
+                let Ok((rx, tx)) = state.peers.mark_peer_connecting(addr, dial_cancel.clone())
+                else {
+                    return Ok(());
+                };
+                let Some(counters) = state.peers.with_peer(addr, |p| p.stats.counters.clone())
+                else {
+                    return Ok(());
+                };
+                state
+                    .task_manage_outgoing_peer(addr, permit, rx, tx, counters, dial_cancel, true)
+                    .await
+            },
+        );
     }
 
     /// Whether this torrent is short of sources: it still wants pieces and has fewer
@@ -2279,6 +2422,10 @@ struct PeerHandler {
     cancel_token: CancellationToken,
 
     client_name_and_version: String,
+
+    /// This dial goes through a NAT, on another peer's introduction: see
+    /// [`TorrentStateLive::punch`].
+    punching: bool,
 }
 
 impl PeerConnectionHandler for &'_ PeerHandler {
@@ -2362,6 +2509,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                     );
                 } else {
                     self.on_pex_message(pex);
+                }
+            }
+            Message::Extended(ExtendedMessage::UtHolepunch(msg)) => {
+                if !self.state.metadata.info.info().private {
+                    self.on_holepunch_message(msg);
                 }
             }
             message => {
@@ -2448,6 +2600,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 });
         }
 
+        if hs.m.ut_holepunch.is_some() {
+            self.state
+                .peers
+                .with_live_mut(self.addr, "peer supports holepunch", |live| {
+                    live.supports_holepunch = true;
+                });
+        }
+
         if let Some(reqq) = hs.reqq.and_then(|reqq| usize::try_from(reqq).ok())
             && reqq > 0
         {
@@ -2525,6 +2685,15 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         {
             handshake.metadata_size = Some(len);
         }
+        // Where we can be dialled: the port of this connection is not it, and a peer
+        // that does not know it cannot tell others about us.
+        handshake.p = self
+            .state
+            .shared
+            .session
+            .upgrade()
+            .and_then(|s| s.announce_port())
+            .map(u32::from);
 
         Ok(())
     }
@@ -2608,6 +2777,7 @@ impl PeerHandler {
             first_message_received: AtomicBool::new(true),
             cancel_token: CancellationToken::new(),
             client_name_and_version: String::new(),
+            punching: false,
         }
     }
 
@@ -2648,6 +2818,7 @@ impl PeerHandler {
         };
 
         let prev = pe.value_mut().take_state(peers);
+        let prev_name = prev.name();
 
         // Only the task that owns the entry may end it. Two tasks name the same address in
         // turn -- a peer is parked by a lowered cap, re-queued by a raised one and dialled
@@ -2691,6 +2862,23 @@ impl PeerHandler {
             }
             // Queued and Dead were sent back above; Connecting has nothing to hand back.
             PeerState::Connecting(_) | PeerState::Queued | PeerState::Dead => {}
+        };
+
+        // Never got as far as the peer: it may be behind a NAT.
+        let unreachable = matches!(
+            error,
+            Some(
+                Error::Timeout("connecting")
+                    | Error::TcpConnect(_)
+                    | Error::UtpConnect(_)
+                    | Error::Connect { .. }
+            )
+        );
+        let was_live = matches!(prev_name, "live");
+        let relays = if unreachable && !self.incoming && !self.punching {
+            pe.value().relays.clone()
+        } else {
+            Vec::new()
         };
 
         let _error = match error {
@@ -2743,6 +2931,8 @@ impl PeerHandler {
         // Prevent deadlocks.
         drop(pe);
 
+        self.state.ask_for_introduction(handle, &relays);
+
         if let Some(dur) = backoff {
             if cfg!(feature = "_disable_reconnect_test") {
                 return Ok(());
@@ -2792,11 +2982,14 @@ impl PeerHandler {
                         })
                         .unwrap_or(false);
                     if should_requeue {
-                        self.state
-                            .peer_requeue_tx
-                            .send(handle)
-                            .ok()
-                            .ok_or(Error::TorrentIsNotLive)?;
+                        // One that never answered waits its turn behind the addresses
+                        // not tried yet: they are likelier to.
+                        let queue = if proven || was_live {
+                            &self.state.peer_requeue_tx
+                        } else {
+                            &self.state.peer_queue_tx
+                        };
+                        queue.send(handle).ok().ok_or(Error::TorrentIsNotLive)?;
                     }
                     Ok::<_, Error>(())
                 },
@@ -4011,7 +4204,7 @@ impl PeerHandler {
                 d.note(crate::peer_sources::PeerSource::Pex, peer.addr);
             }
             self.state
-                .add_peer_if_not_seen(peer.addr)
+                .add_peer_from_pex(peer.addr, peer.flags, self.addr)
                 .map_err(|error| {
                     warn!(
                         id = self.state.shared.id,
@@ -4023,6 +4216,50 @@ impl PeerHandler {
                 })
                 .ok();
         });
+    }
+
+    fn on_holepunch_message(&self, msg: UtHolepunch) {
+        let peers = &self.state.peers;
+        match msg.kind {
+            HolepunchKind::Connect => self.state.punch(msg.addr),
+            HolepunchKind::Error(code) => {
+                debug!(peer = %msg.addr, relay = %self.addr, code, "no introduction");
+            }
+            // The other role: introduce two peers of ours to each other. Both over uTP: the
+            // address of a TCP connection is not one that can be dialled over uTP.
+            HolepunchKind::Rendezvous => {
+                let over_utp =
+                    |live: &peer::LivePeerState| live.connection_kind == ConnectionKind::Utp;
+                let target = peers
+                    .with_live(msg.addr, |live| {
+                        over_utp(live).then(|| (live.supports_holepunch, live.tx.clone()))
+                    })
+                    .flatten()
+                    .filter(|_| peers.with_live(self.addr, over_utp).unwrap_or(false));
+                let error = match target {
+                    _ if msg.addr == self.addr => Some(ERR_NO_SELF),
+                    None => Some(ERR_NOT_CONNECTED),
+                    Some((false, _)) => Some(ERR_NO_SUPPORT),
+                    Some((true, tx)) => {
+                        let _ = tx.send(WriterRequest::UtHolepunch(UtHolepunch {
+                            kind: HolepunchKind::Connect,
+                            addr: self.addr,
+                        }));
+                        None
+                    }
+                };
+                // Without its own support the peer cannot be answered.
+                if peers
+                    .with_live(self.addr, |live| live.supports_holepunch)
+                    .unwrap_or(false)
+                {
+                    let _ = self.tx.send(WriterRequest::UtHolepunch(UtHolepunch {
+                        kind: error.map_or(HolepunchKind::Connect, HolepunchKind::Error),
+                        addr: msg.addr,
+                    }));
+                }
+            }
+        }
     }
 
     fn is_choked(&self) -> bool {
@@ -4108,6 +4345,27 @@ fn is_forgettable(peer: &Peer) -> bool {
 /// ([`TorrentStateLive::bring_forward_if_starving`]).
 pub const BRING_FORWARD_PER_MINUTE: u32 = 4;
 
+/// PEX flags of an address (BEP 11).
+const PEX_HOLEPUNCH: u8 = 0x08;
+const PEX_REACHABLE: u8 = 0x10;
+
+/// How many introductions through NATs a torrent follows a minute: a peer can name any
+/// address in one.
+const PUNCHES_PER_MINUTE: u32 = 60;
+/// How long an introduction waits for a dialling slot; past it the other end has given up.
+const PUNCH_PERMIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Which of the adder's queues an address came from.
+#[derive(Clone, Copy)]
+enum DialRank {
+    /// A peer we have talked to.
+    Proven,
+    /// Another peer has reached it.
+    Likely,
+    /// Named by a tracker, the DHT or PEX.
+    Guess,
+}
+
 /// The bring-forward budget: a count within a one-minute window.
 #[derive(Debug)]
 struct BringForward {
@@ -4127,12 +4385,16 @@ impl Default for BringForward {
 impl BringForward {
     /// Spends one of the minute's dials, or answers `false` when they are spent.
     fn take_one(&mut self) -> bool {
+        self.take(BRING_FORWARD_PER_MINUTE)
+    }
+
+    fn take(&mut self, per_minute: u32) -> bool {
         let now = Instant::now();
         if now.duration_since(self.window) >= Duration::from_secs(60) {
             self.window = now;
             self.used = 0;
         }
-        if self.used >= BRING_FORWARD_PER_MINUTE {
+        if self.used >= per_minute {
             return false;
         }
         self.used += 1;
@@ -4531,6 +4793,104 @@ mod connection_tests {
             "the choked peer still holds {:?}",
             live.inflight_piece_owners()
         );
+        Ok(())
+    }
+
+    /// **A peer that asks to be introduced to another gets both told, or is told why not**
+    /// (BEP 55, the relay's part).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rendezvous_introduces_two_utp_peers_to_each_other() -> anyhow::Result<()> {
+        use super::{ERR_NO_SELF, ERR_NO_SUPPORT, ERR_NOT_CONNECTED, HolepunchKind, UtHolepunch};
+
+        setup_test_logging();
+        let files =
+            create_default_random_dir_with_torrents(1, CHUNK_SIZE as usize * 4, Some("holepunch"));
+        let torrent = create_torrent(
+            files.path(),
+            CreateTorrentOptions {
+                piece_length: Some(CHUNK_SIZE),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await?;
+        let dir = TempDir::with_prefix("holepunch_client")?;
+        let session = Session::new_with_opts(
+            dir.path().into(),
+            crate::SessionOptions {
+                dht: None,
+                persistence: None,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.as_bytes()?.to_vec()),
+                Some(crate::AddTorrentOptions {
+                    overwrite: true,
+                    output_folder: Some(dir.path().to_str().unwrap().to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("expected a handle")?;
+        tokio::time::timeout(Duration::from_secs(30), handle.wait_until_initialized()).await??;
+        let live = handle.live().context("expected a live torrent")?;
+
+        let connect = |port: u16, kind: ConnectionKind, holepunch: bool| {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            live.peers.add_if_not_seen(addr).unwrap();
+            let (rx, tx) = live
+                .peers
+                .mark_peer_connecting(addr, CancellationToken::new())
+                .unwrap();
+            live.peers.with_peer_mut(addr, "test", |p| {
+                p.connecting_to_live(Id20::new([0u8; 20]), &live.peers, kind);
+            });
+            live.peers.with_live_mut(addr, "test", |l| {
+                l.supports_holepunch = holepunch;
+            });
+            (addr, rx, tx)
+        };
+        let told = |rx: &mut UnboundedReceiver<WriterRequest>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|r| match r {
+                    WriterRequest::UtHolepunch(m) => Some((m.kind, m.addr)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let (asking, mut asking_rx, tx) = connect(1, ConnectionKind::Utp, true);
+        let (target, mut target_rx, _tx1) = connect(2, ConnectionKind::Utp, true);
+        let (mute, mut mute_rx, _tx2) = connect(3, ConnectionKind::Utp, false);
+        let (tcp, mut tcp_rx, _tx3) = connect(4, ConnectionKind::Tcp, true);
+        let stranger = SocketAddr::from((Ipv4Addr::LOCALHOST, 5));
+        let handler = PeerHandler::for_test(live.clone(), asking, tx);
+        let ask = |addr| {
+            handler.on_holepunch_message(UtHolepunch {
+                kind: HolepunchKind::Rendezvous,
+                addr,
+            })
+        };
+
+        ask(target);
+        assert_eq!(told(&mut asking_rx), [(HolepunchKind::Connect, target)]);
+        assert_eq!(told(&mut target_rx), [(HolepunchKind::Connect, asking)]);
+
+        for (addr, code) in [
+            (mute, ERR_NO_SUPPORT),
+            (tcp, ERR_NOT_CONNECTED),
+            (stranger, ERR_NOT_CONNECTED),
+            (asking, ERR_NO_SELF),
+        ] {
+            ask(addr);
+            assert_eq!(told(&mut asking_rx), [(HolepunchKind::Error(code), addr)]);
+        }
+        assert!(told(&mut mute_rx).is_empty());
+        assert!(told(&mut tcp_rx).is_empty());
         Ok(())
     }
 

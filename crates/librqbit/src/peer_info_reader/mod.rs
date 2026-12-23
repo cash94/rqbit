@@ -1,5 +1,6 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use anyhow::Context;
 use bencode::from_bytes;
 use buffers::{ByteBuf, ByteBufOwned};
 use bytes::Bytes;
@@ -11,7 +12,7 @@ use librqbit_core::{
 };
 use parking_lot::{Mutex, RwLock};
 use peer_binary_protocol::{
-    Handshake, Message,
+    DoubleBufHelper, Handshake, MAX_MSG_LEN, MSGID_EXTENDED, MY_EXTENDED_UT_METADATA, Message,
     extended::{
         ExtendedMessage,
         handshake::ExtendedHandshake,
@@ -19,16 +20,131 @@ use peer_binary_protocol::{
     },
 };
 use sha1w::{ISha1, Sha1};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc::UnboundedSender,
+};
 use tracing::trace;
 
 use crate::{
+    mse::MseReader,
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
+    session::CheckedIncomingConnection,
     spawn_utils::BlockingSpawner,
     stream_connect::{ConnectionKind, StreamConnector},
 };
+
+/// The largest message a peer may send while we read the metadata from it, and the most
+/// of what it sends meanwhile that we keep for the torrent.
+const MAX_INCOMING_FRAME: usize = 2 * 1024 * 1024;
+const INCOMING_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Read the metadata from a peer that dialled us, and give the connection back: a seeder
+/// behind a NAT cannot be dialled, so hanging up on it once we have the metadata would
+/// leave the torrent without it until it calls again.
+///
+/// Everything but the metadata itself (its extended handshake, bitfield, unchoke) is put
+/// back in front of the stream, for the live torrent to read.
+pub(crate) async fn read_metainfo_from_incoming(
+    mut conn: CheckedIncomingConnection,
+    peer_id: Id20,
+    info_hash: Id20,
+    announce_port: Option<u16>,
+    client_name_and_version: String,
+) -> anyhow::Result<(TorrentAndInfoBytes, CheckedIncomingConnection)> {
+    if !conn.handshake.supports_extended() {
+        anyhow::bail!("this peer does not support extended handshaking");
+    }
+    let mut out = vec![0u8; MAX_MSG_LEN];
+    let n = Handshake::new(info_hash, peer_id).serialize_unchecked_len(&mut out);
+    conn.writer.write_all(&out[..n]).await?;
+    let mut hs = ExtendedHandshake::new();
+    hs.v = Some(ByteBuf(client_name_and_version.as_bytes()));
+    hs.p = announce_port.map(u32::from);
+    let n =
+        Message::Extended(ExtendedMessage::Handshake(hs)).serialize(&mut out, &Default::default)?;
+    conn.writer.write_all(&out[..n]).await?;
+
+    let mut inbox = conn.read_buf.take_unread();
+    let mut replay = Vec::new();
+    let mut locked: Option<HandlerLocked> = None;
+    loop {
+        while let Some(len) = inbox.first_chunk::<4>().map(|b| u32::from_be_bytes(*b)) {
+            let total = 4 + len as usize;
+            if total > MAX_INCOMING_FRAME || replay.len() + total > MAX_INCOMING_FRAME {
+                anyhow::bail!("the peer sent too much before its metadata");
+            }
+            let Some(frame) = inbox.get(..total) else {
+                break;
+            };
+            let mut keep = true;
+            let mut done = false;
+            // Only the extended messages this is about: anything else is for the torrent.
+            if total > 5
+                && frame[4] == MSGID_EXTENDED
+                && [0, MY_EXTENDED_UT_METADATA].contains(&frame[5])
+            {
+                match ExtendedMessage::deserialize(DoubleBufHelper::new(&frame[5..], &[]))? {
+                    ExtendedMessage::Handshake(h) if locked.is_none() => {
+                        let ids = h.peer_extended_messages();
+                        if ids.ut_metadata.is_none() {
+                            anyhow::bail!("peer does not support ut_metadata");
+                        }
+                        let inner = HandlerLocked::new(
+                            h.metadata_size
+                                .context("peer does not have metadata_size")?,
+                        )?;
+                        for i in 0..inner.total_pieces {
+                            let n = Message::Extended(ExtendedMessage::UtMetadata(
+                                UtMetadata::Request(i.try_into()?),
+                            ))
+                            .serialize(&mut out, &|| ids)?;
+                            conn.writer.write_all(&out[..n]).await?;
+                        }
+                        locked = Some(inner);
+                    }
+                    ExtendedMessage::UtMetadata(UtMetadata::Data(d)) => {
+                        keep = false;
+                        done = locked
+                            .as_mut()
+                            .context("metadata before the extended handshake")?
+                            .record_piece(&d, &info_hash)?;
+                    }
+                    ExtendedMessage::UtMetadata(UtMetadata::Reject(_)) => {
+                        anyhow::bail!("the peer refused to send its metadata")
+                    }
+                    _ => {}
+                }
+            }
+            if keep {
+                replay.extend_from_slice(frame);
+            }
+            inbox.drain(..total);
+            if done {
+                let buf = Bytes::from(locked.take().map(|l| l.buffer).unwrap_or_default());
+                let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
+                    .map(|i| {
+                        use clone_to_owned::CloneToOwned;
+                        i.clone_to_owned(Some(&buf))
+                    })
+                    .map_err(|e| e.into_kind())?;
+                replay.append(&mut inbox);
+                conn.reader = Box::new(MseReader::plain_with_prefix(conn.reader, replay));
+                conn.greeted = true;
+                return Ok(((info, ByteBufOwned(buf)), conn));
+            }
+        }
+        let n = tokio::time::timeout(INCOMING_READ_TIMEOUT, conn.reader.read(&mut out))
+            .await
+            .context("timeout reading metadata")??;
+        if n == 0 {
+            anyhow::bail!("peer disconnected before its metadata");
+        }
+        inbox.extend_from_slice(&out[..n]);
+    }
+}
 
 pub(crate) async fn read_metainfo_from_peer(
     addr: SocketAddr,

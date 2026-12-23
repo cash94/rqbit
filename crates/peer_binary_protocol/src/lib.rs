@@ -46,13 +46,14 @@ const MSGID_BITFIELD: MsgId = 5;
 const MSGID_REQUEST: MsgId = 6;
 const MSGID_PIECE: MsgId = 7;
 const MSGID_CANCEL: MsgId = 8;
-const MSGID_EXTENDED: MsgId = 20;
+pub const MSGID_EXTENDED: MsgId = 20;
 
 pub const EXTENDED_UT_METADATA_KEY: &[u8] = b"ut_metadata";
 pub const MY_EXTENDED_UT_METADATA: u8 = 3;
 
 pub const EXTENDED_UT_PEX_KEY: &[u8] = b"ut_pex";
 pub const MY_EXTENDED_UT_PEX: u8 = 1;
+pub const MY_EXTENDED_UT_HOLEPUNCH: u8 = 4;
 
 #[derive(Clone, Copy)]
 pub struct MsgIdDebug(MsgId);
@@ -89,6 +90,8 @@ pub enum MessageDeserializeError {
     NotEnoughData(usize, Option<MsgIdDebug>),
     #[error("need a contiguous input to deserialize")]
     NeedContiguous,
+    #[error("invalid ut_holepunch message")]
+    InvalidHolepunch,
     #[error("unsupported message id {0}")]
     UnsupportedMessageId(u8),
     #[error(transparent)]
@@ -241,6 +244,8 @@ pub enum SerializeError {
     NeedUtMetadata,
     #[error("need peer's handshake to serialize ut_pex, or peer does't support ut_pex")]
     NeedPex,
+    #[error("need peer's handshake to serialize ut_holepunch, or peer doesn't support it")]
+    NeedHolepunch,
 }
 
 impl From<std::io::Error> for SerializeError {

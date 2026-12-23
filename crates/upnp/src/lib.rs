@@ -100,12 +100,41 @@ pub fn get_local_ip_relative_to(
     bail!("couldn't find a local ip address")
 }
 
+/// UPnP error 725, OnlyPermanentLeasesSupported: the gateway takes no lease time.
+const ERROR_ONLY_PERMANENT_LEASES: &str = "<errorCode>725</errorCode>";
+
 async fn forward_port(
     service: &WanService,
     local_ip: IpAddr,
+    protocol: &str,
     port: u16,
     lease_duration: Duration,
 ) -> anyhow::Result<()> {
+    let (status, text) =
+        add_port_mapping(service, local_ip, protocol, port, lease_duration).await?;
+    if status.is_success() {
+        debug!(%local_ip, port, protocol, "successfully port forwarded");
+        return Ok(());
+    }
+    if text.contains(ERROR_ONLY_PERMANENT_LEASES) && !lease_duration.is_zero() {
+        debug!(port, protocol, "the gateway takes only permanent leases");
+        let (status, _) =
+            add_port_mapping(service, local_ip, protocol, port, Duration::ZERO).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        bail!("failed port forwarding (permanent lease): {}", status);
+    }
+    bail!("failed port forwarding: {}", status);
+}
+
+async fn add_port_mapping(
+    service: &WanService,
+    local_ip: IpAddr,
+    protocol: &str,
+    port: u16,
+    lease_duration: Duration,
+) -> anyhow::Result<(reqwest::StatusCode, String)> {
     let request_body = format!(
         r#"
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
@@ -114,7 +143,7 @@ async fn forward_port(
                 <u:AddPortMapping xmlns:u="{service_type}">
                     <NewRemoteHost></NewRemoteHost>
                     <NewExternalPort>{port}</NewExternalPort>
-                    <NewProtocol>TCP</NewProtocol>
+                    <NewProtocol>{protocol}</NewProtocol>
                     <NewInternalPort>{port}</NewInternalPort>
                     <NewInternalClient>{local_ip}</NewInternalClient>
                     <NewEnabled>1</NewEnabled>
@@ -153,12 +182,7 @@ async fn forward_port(
         .context("error reading response text")?;
 
     trace!(status = %status, text=response_text, "AddPortMapping response");
-    if !status.is_success() {
-        bail!("failed port forwarding: {}", status);
-    } else {
-        debug!(%local_ip, port, "successfully port forwarded");
-    }
-    Ok(())
+    Ok((status, response_text))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -434,6 +458,9 @@ pub struct UpnpPortForwarderOptions {
     /// nothing or fails, up to this; it drops back to `discover_interval` once
     /// a gateway answers or a mapping is lost.
     pub discover_interval_max: Duration,
+    /// Map each port for UDP too, which uTP needs. The state speaks of TCP: a
+    /// gateway that refuses only UDP still counts as holding the mapping.
+    pub udp: bool,
 }
 
 impl Default for UpnpPortForwarderOptions {
@@ -443,6 +470,7 @@ impl Default for UpnpPortForwarderOptions {
             discover_timeout: Duration::from_secs(10),
             discover_interval_max: Duration::from_secs(600),
             lease_duration: Duration::from_secs(60),
+            udp: false,
         }
     }
 }
@@ -575,6 +603,7 @@ trait Gateways {
 struct NetworkGateways {
     bind_device: Option<BindDevice>,
     discover_timeout: Duration,
+    udp: bool,
 }
 
 impl Gateways for NetworkGateways {
@@ -619,7 +648,13 @@ impl Gateways for NetworkGateways {
         port: u16,
         lease_duration: Duration,
     ) -> anyhow::Result<()> {
-        forward_port(service, local_ip, port, lease_duration).await
+        forward_port(service, local_ip, "TCP", port, lease_duration).await?;
+        if self.udp
+            && let Err(e) = forward_port(service, local_ip, "UDP", port, lease_duration).await
+        {
+            debug!(port, "failed to forward the UDP port: {e:#}");
+        }
+        Ok(())
     }
 }
 
@@ -659,6 +694,7 @@ impl UpnpPortForwarder {
         let gateways = NetworkGateways {
             bind_device: self.bind_device,
             discover_timeout: self.opts.discover_timeout,
+            udp: self.opts.udp,
         };
         run(&self.ports, &self.opts, &gateways, &self.state).await
     }
@@ -1927,6 +1963,53 @@ mod wan_ppp_tests {
         }
     }
 
+    /// A gateway that takes only permanent leases gets the same mapping without one.
+    #[tokio::test]
+    async fn a_refused_lease_is_asked_for_as_permanent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for answer in [
+                "HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-length: 26\r\n\r\n<errorCode>725</errorCode>",
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+            ] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !String::from_utf8_lossy(&req).contains("</s:Envelope>") {
+                    let mut b = [0u8; 4096];
+                    let n = s.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    req.extend_from_slice(&b[..n]);
+                }
+                s.write_all(answer.as_bytes()).await.unwrap();
+                seen.push(String::from_utf8(req).unwrap());
+            }
+            seen
+        });
+        let service = WanService {
+            control_url: Url::parse(&format!("http://{addr}/ctl")).unwrap(),
+            service_type: SERVICE_TYPE_WAN_PPP_CONNECTION,
+        };
+        forward_port(
+            &service,
+            "192.168.1.2".parse().unwrap(),
+            "UDP",
+            6881,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let seen = server.await.unwrap();
+        assert!(
+            seen.iter()
+                .all(|r| r.contains("<NewProtocol>UDP</NewProtocol>"))
+        );
+        assert!(seen[0].contains("<NewLeaseDuration>60</NewLeaseDuration>"));
+        assert!(seen[1].contains("<NewLeaseDuration>0</NewLeaseDuration>"));
+    }
+
     #[tokio::test]
     async fn add_port_mapping_names_the_service_it_was_found_as() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1939,6 +2022,7 @@ mod wan_ppp_tests {
         forward_port(
             &service,
             "192.168.1.2".parse().unwrap(),
+            "TCP",
             6881,
             std::time::Duration::from_secs(60),
         )

@@ -258,7 +258,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         peers
             .with_peer_mut(addr, "test", |peer| {
-                peer.incoming_connection(Id20::default(), tx, peers, ConnectionKind::Tcp)
+                peer.incoming_connection(Id20::default(), tx, peers, ConnectionKind::Tcp, false)
             })
             .unwrap()
             .unwrap();
@@ -270,6 +270,41 @@ mod tests {
             peers.stats().live_seeders,
             peers.session_stats.snapshot().live_seeders,
         )
+    }
+
+    /// Both ends dialled at once: the incoming connection replaces our dial only when the
+    /// caller says it wins, and the dial is cancelled then.
+    #[test]
+    fn an_incoming_connection_takes_over_our_dial_only_when_told() {
+        let peers = make_peer_states();
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        peers.add_if_not_seen(addr).unwrap();
+        let dial = CancellationToken::new();
+        let _channel = peers.mark_peer_connecting(addr, dial.clone()).unwrap();
+        let incoming = |over_our_dial| {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            peers
+                .with_peer_mut(addr, "test", |peer| {
+                    peer.incoming_connection(
+                        Id20::default(),
+                        tx,
+                        &peers,
+                        ConnectionKind::Utp,
+                        over_our_dial,
+                    )
+                })
+                .unwrap()
+                .is_ok()
+        };
+
+        assert!(!incoming(false));
+        assert!(!dial.is_cancelled());
+        assert!(incoming(true));
+        assert!(dial.is_cancelled());
+        assert_eq!(peers.stats().live, 1);
+        assert_eq!(peers.stats().connecting, 0);
+        // Live by now: nothing takes that over.
+        assert!(!incoming(true));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use peer_binary_protocol::{
     Handshake, MAX_MSG_LEN, Message,
     extended::{
         ExtendedMessage, PeerExtendedMessageIds, handshake::ExtendedHandshake,
-        ut_metadata::UtMetadata, ut_pex::UtPex,
+        ut_holepunch::UtHolepunch, ut_metadata::UtMetadata, ut_pex::UtPex,
     },
     serialize_piece_preamble,
 };
@@ -72,6 +72,7 @@ pub enum WriterRequest {
     Have(ValidPieceIndex),
     UtMetadata(UtMetadata<ByteBufOwned>),
     UtPex(UtPex<ByteBufOwned>),
+    UtHolepunch(UtHolepunch),
     ReadChunkRequest(ChunkInfo),
     Disconnect(anyhow::Result<()>),
 }
@@ -114,7 +115,11 @@ pub(crate) struct PeerConnection<H> {
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
     upload_enabled: Option<tokio::sync::watch::Receiver<bool>>,
+    utp_only: bool,
 }
+
+/// How long a dial through a NAT may take: the first SYNs open the way and are lost.
+const HOLEPUNCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[cfg(not(feature = "miri"))]
 pub(crate) async fn with_timeout<T>(
@@ -180,7 +185,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             options: options.unwrap_or_default(),
             connector,
             upload_enabled: None,
+            utp_only: false,
         }
+    }
+
+    /// Dial over uTP only, as a hole through a NAT is punched.
+    pub fn with_utp_only(mut self, utp_only: bool) -> Self {
+        self.utp_only = utp_only;
+        self
     }
 
     /// Follow the session's upload switch (`Session::set_upload_enabled`): unchoke the
@@ -223,17 +235,19 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         );
 
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-        let my_handshake = Handshake::new(self.info_hash, self.peer_id);
-        let hlen = my_handshake.serialize_unchecked_len(&mut *write_buf);
-        with_timeout(
-            "writing handshake",
-            rwtimeout,
-            incoming
-                .writer
-                .write_all(&write_buf[..hlen])
-                .map_err(Error::WriteHandshake),
-        )
-        .await?;
+        if !incoming.greeted {
+            let my_handshake = Handshake::new(self.info_hash, self.peer_id);
+            let hlen = my_handshake.serialize_unchecked_len(&mut *write_buf);
+            with_timeout(
+                "writing handshake",
+                rwtimeout,
+                incoming
+                    .writer
+                    .write_all(&write_buf[..hlen])
+                    .map_err(Error::WriteHandshake),
+            )
+            .await?;
+        }
 
         // What the peer supports is in the peer's handshake, not in ours.
         let handshake_supports_extended = incoming.handshake.supports_extended();
@@ -277,12 +291,21 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
-            "connecting",
-            connect_timeout,
-            self.connector.connect(self.addr),
-        )
-        .await?;
+        let (ckind, mut read, mut write) = if self.utp_only {
+            with_timeout(
+                "connecting",
+                connect_timeout.max(HOLEPUNCH_CONNECT_TIMEOUT),
+                self.connector.connect_utp(self.addr),
+            )
+            .await?
+        } else {
+            with_timeout(
+                "connecting",
+                connect_timeout,
+                self.connector.connect(self.addr),
+            )
+            .await?
+        };
         self.handler.on_connected(now.elapsed());
 
         if encrypted {
@@ -520,6 +543,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     }
                     WriterRequest::UtPex(ut_pex) => {
                         Message::Extended(ExtendedMessage::UtPex(ut_pex.as_borrowed()))
+                            .serialize(&mut *write_buf, ext_msg_ids)?
+                    }
+                    WriterRequest::UtHolepunch(m) => {
+                        Message::Extended(ExtendedMessage::UtHolepunch(m))
                             .serialize(&mut *write_buf, ext_msg_ids)?
                     }
                     WriterRequest::ReadChunkRequest(chunk) => {
