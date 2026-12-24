@@ -892,6 +892,12 @@ impl Session {
                             Some(librqbit_upnp::UpnpPortForwarderOptions {
                                 // uTP is over UDP, on the same port.
                                 udp: listen.utp_socket.is_some(),
+                                // Some routers log every renewal and re-create their
+                                // firewall rules for it: a lease of a minute, renewed
+                                // every half, is one after another.
+                                lease_duration: Duration::from_secs(2 * 3600),
+                                check_interval: Some(Duration::from_secs(600)),
+                                discover_interval_found: Some(Duration::from_secs(1800)),
                                 ..Default::default()
                             }),
                             bind_device.clone(),

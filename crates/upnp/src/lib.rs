@@ -135,12 +135,8 @@ async fn add_port_mapping(
     port: u16,
     lease_duration: Duration,
 ) -> anyhow::Result<(reqwest::StatusCode, String)> {
-    let request_body = format!(
+    let args = format!(
         r#"
-        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
-            s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-            <s:Body>
-                <u:AddPortMapping xmlns:u="{service_type}">
                     <NewRemoteHost></NewRemoteHost>
                     <NewExternalPort>{port}</NewExternalPort>
                     <NewProtocol>{protocol}</NewProtocol>
@@ -148,12 +144,81 @@ async fn add_port_mapping(
                     <NewInternalClient>{local_ip}</NewInternalClient>
                     <NewEnabled>1</NewEnabled>
                     <NewPortMappingDescription>rust UPnP</NewPortMappingDescription>
-                    <NewLeaseDuration>{}</NewLeaseDuration>
-                </u:AddPortMapping>
+                    <NewLeaseDuration>{}</NewLeaseDuration>"#,
+        lease_duration.as_secs(),
+    );
+    soap_request(service, "AddPortMapping", &args).await
+}
+
+/// UPnP error 714, NoSuchEntryInArray: the gateway holds no such mapping.
+const ERROR_NO_SUCH_ENTRY: &str = "<errorCode>714</errorCode>";
+
+/// What a gateway says about a mapping we asked it for earlier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MappingCheck {
+    /// It is there and points at us, for this much longer; `None` is a
+    /// permanent lease, or a gateway that does not say.
+    Held(Option<Duration>),
+    /// It is gone, or points at another host.
+    Missing,
+    /// The gateway answered, but not with anything that tells.
+    Unknown,
+}
+
+/// Asks the gateway for the mapping without touching it: unlike
+/// AddPortMapping, which some routers carry out by deleting their firewall
+/// rules and adding them again.
+async fn check_port_mapping(
+    service: &WanService,
+    local_ip: IpAddr,
+    protocol: &str,
+    port: u16,
+) -> anyhow::Result<MappingCheck> {
+    let args = format!(
+        r#"
+                    <NewRemoteHost></NewRemoteHost>
+                    <NewExternalPort>{port}</NewExternalPort>
+                    <NewProtocol>{protocol}</NewProtocol>"#
+    );
+    let (status, text) = soap_request(service, "GetSpecificPortMappingEntry", &args).await?;
+    if text.contains(ERROR_NO_SUCH_ENTRY) {
+        return Ok(MappingCheck::Missing);
+    }
+    let value = |name: &str| {
+        let rest = text.split_once(&format!("<{name}>"))?.1;
+        Some(rest.split_once('<')?.0.trim())
+    };
+    if !status.is_success() {
+        return Ok(MappingCheck::Unknown);
+    }
+    let Some(client) = value("NewInternalClient").and_then(|v| v.parse::<IpAddr>().ok()) else {
+        return Ok(MappingCheck::Unknown);
+    };
+    if client != local_ip {
+        return Ok(MappingCheck::Missing);
+    }
+    let left = value("NewLeaseDuration")
+        .and_then(|v| v.parse().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs);
+    Ok(MappingCheck::Held(left))
+}
+
+async fn soap_request(
+    service: &WanService,
+    action: &str,
+    args: &str,
+) -> anyhow::Result<(reqwest::StatusCode, String)> {
+    let request_body = format!(
+        r#"
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+            s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+            <s:Body>
+                <u:{action} xmlns:u="{service_type}">{args}
+                </u:{action}>
             </s:Body>
         </s:Envelope>
     "#,
-        lease_duration.as_secs(),
         service_type = service.service_type,
     );
 
@@ -167,7 +232,7 @@ async fn add_port_mapping(
         .header("Content-Type", "text/xml")
         .header(
             "SOAPAction",
-            format!("\"{}#AddPortMapping\"", service.service_type),
+            format!("\"{}#{action}\"", service.service_type),
         )
         .body(request_body)
         .send()
@@ -181,7 +246,7 @@ async fn add_port_mapping(
         .await
         .context("error reading response text")?;
 
-    trace!(status = %status, text=response_text, "AddPortMapping response");
+    trace!(status = %status, text=response_text, "{action} response");
     Ok((status, response_text))
 }
 
@@ -449,9 +514,21 @@ async fn search(
 }
 
 pub struct UpnpPortForwarderOptions {
+    /// Renewed when half of it has passed.
     pub lease_duration: Duration,
-    /// How often to search for gateways while one answers.
+    /// How often to ask the gateway, between renewals, whether it still holds
+    /// the mapping, and map the port again if it does not: with a long lease
+    /// a router that restarted would otherwise keep it closed until the next
+    /// renewal. Also the longest wait before a refused mapping is asked for
+    /// again. `None` asks nothing, which is fine for a short lease.
+    pub check_interval: Option<Duration>,
+    /// How often to search for gateways while one answers, unless
+    /// `discover_interval_found` says otherwise, and the shortest wait between
+    /// searches while none does.
     pub discover_interval: Duration,
+    /// How often to search for gateways while one answers. `None` is
+    /// `discover_interval`.
+    pub discover_interval_found: Option<Duration>,
     pub discover_timeout: Duration,
     /// The longest wait between searches while none answers. The wait starts
     /// at `discover_interval` and doubles after each search that finds
@@ -469,7 +546,9 @@ impl Default for UpnpPortForwarderOptions {
             discover_interval: Duration::from_secs(60),
             discover_timeout: Duration::from_secs(10),
             discover_interval_max: Duration::from_secs(600),
+            discover_interval_found: None,
             lease_duration: Duration::from_secs(60),
+            check_interval: None,
             udp: false,
         }
     }
@@ -597,6 +676,15 @@ trait Gateways {
         port: u16,
         lease_duration: Duration,
     ) -> anyhow::Result<()>;
+
+    /// Whether the gateway still holds the mapping. An error means it could
+    /// not be asked at all.
+    async fn check_port_mapping(
+        &self,
+        service: &WanService,
+        local_ip: IpAddr,
+        port: u16,
+    ) -> anyhow::Result<MappingCheck>;
 }
 
 /// The real network: SSDP, HTTP and SOAP.
@@ -655,6 +743,17 @@ impl Gateways for NetworkGateways {
             debug!(port, "failed to forward the UDP port: {e:#}");
         }
         Ok(())
+    }
+
+    // TCP speaks for both: they are mapped together, and a gateway that
+    // refuses UDP would otherwise be asked for it at every check.
+    async fn check_port_mapping(
+        &self,
+        service: &WanService,
+        local_ip: IpAddr,
+        port: u16,
+    ) -> anyhow::Result<MappingCheck> {
+        check_port_mapping(service, local_ip, "TCP", port).await
     }
 }
 
@@ -800,7 +899,7 @@ async fn discovery<G: Gateways>(
         };
         let wait = if found {
             backoff = base;
-            base
+            opts.discover_interval_found.unwrap_or(base)
         } else {
             let wait = backoff;
             backoff = (backoff * 2).min(max);
@@ -829,17 +928,26 @@ async fn lease_end(at: Option<Instant>) {
     }
 }
 
+/// How long after a lease ends to look whether the gateway dropped it.
+const AFTER_LEASE_END: Duration = Duration::from_secs(5);
+
 async fn manage_port<G: Gateways>(
     gateways: &G,
     service: &WanService,
     local_ip: IpAddr,
     port: u16,
-    lease_duration: Duration,
+    opts: &UpnpPortForwarderOptions,
     state: &watch::Sender<PortForwardingState>,
     mapping_lost: &UnboundedSender<()>,
 ) {
-    let mut interval = tokio::time::interval(lease_duration / 2);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let lease_duration = opts.lease_duration;
+    let renew_every = lease_duration / 2;
+    let retry_every = opts
+        .check_interval
+        .map_or(renew_every, |i| i.min(renew_every));
+    // When to ask for the mapping, and when to look whether it is still there.
+    let mut renew_at = Instant::now();
+    let mut check_at: Option<Instant> = None;
     let via = service.control_url.to_string();
     // When the gateway drops the mapping unless we renew it first.
     let mut lease_ends: Option<Instant> = None;
@@ -858,7 +966,42 @@ async fn manage_port<G: Gateways>(
     loop {
         tokio::select! {
             biased;
-            _ = interval.tick() => {}
+            _ = tokio::time::sleep_until(renew_at) => {}
+            _ = lease_end(check_at) => {
+                // Only looks: a mapping that is there is left alone.
+                let now = Instant::now();
+                let mut next = opts.check_interval.unwrap_or(renew_every);
+                let checked = gateways.check_port_mapping(service, local_ip, port);
+                tokio::pin!(checked);
+                let checked = loop {
+                    tokio::select! {
+                        biased;
+                        r = &mut checked => break r,
+                        _ = lease_end(lease_ends) => lost(&mut lease_ends),
+                    }
+                };
+                match checked {
+                    Ok(MappingCheck::Held(left)) => {
+                        // Not every router counts a renewed lease anew: go by what it says.
+                        if let Some(left) = left {
+                            lease_ends = Some(now + left);
+                            next = next.min(left + AFTER_LEASE_END);
+                        }
+                    }
+                    Ok(MappingCheck::Missing) => {
+                        debug!(port, "the gateway no longer holds the mapping");
+                        renew_at = Instant::now();
+                    }
+                    Ok(MappingCheck::Unknown) => {}
+                    Err(e) => {
+                        // It may have come back at another address.
+                        debug!(port, "failed to check the mapping: {e:#}");
+                        let _ = mapping_lost.send(());
+                    }
+                }
+                check_at = Some(Instant::now() + next);
+                continue;
+            }
             _ = lease_end(lease_ends) => {
                 lost(&mut lease_ends);
                 continue;
@@ -882,6 +1025,8 @@ async fn manage_port<G: Gateways>(
                 debug!(%local_ip, port, "successfully port forwarded");
                 refused.clear(format_args!("port {port} is forwarded again"));
                 lease_ends = Some(sent + lease_duration);
+                renew_at = sent + renew_every;
+                check_at = opts.check_interval.map(|i| sent + i);
                 update_state(state, |s| {
                     if let Some(p) = s.port_mut(port) {
                         if !p.held_via.contains(&via) {
@@ -895,6 +1040,7 @@ async fn manage_port<G: Gateways>(
             }
             Err(e) => {
                 refused.fail(format_args!("failed to forward port {port}: {e:#}"));
+                renew_at = sent + retry_every;
                 update_state(state, |s| {
                     if let Some(p) = s.port_mut(port) {
                         p.error = Some(format!("{e:#}"));
@@ -920,7 +1066,7 @@ async fn manage_service<G: Gateways>(
             &service,
             local_ip,
             port,
-            opts.lease_duration,
+            opts,
             state,
             mapping_lost,
         )
@@ -1135,7 +1281,7 @@ mod forwarder_tests {
     use url::Url;
 
     use crate::{
-        FoundGateway, Gateways, PortForwardingState, SERVICE_TYPE_WAN_IP_CONNECTION,
+        FoundGateway, Gateways, MappingCheck, PortForwardingState, SERVICE_TYPE_WAN_IP_CONNECTION,
         UpnpDiscoverResponse, UpnpPortForwarderOptions, WanService, run,
     };
 
@@ -1159,6 +1305,15 @@ mod forwarder_tests {
         searches: Mutex<Vec<Duration>>,
         /// How many AddPortMapping requests came in.
         mappings: AtomicU64,
+        /// How many times it was asked whether it holds the mapping.
+        checks: AtomicU64,
+        /// When the mapping it holds runs out.
+        lease_ends: Mutex<Option<Instant>>,
+        /// Renewing a mapping leaves its old end in place.
+        keeps_old_lease: AtomicBool,
+        /// Checks are refused, or never get through.
+        checks_unknown: AtomicBool,
+        checks_fail: AtomicBool,
     }
 
     impl FakeRouter {
@@ -1173,6 +1328,11 @@ mod forwarder_tests {
                 start: Instant::now(),
                 searches: Mutex::new(Vec::new()),
                 mappings: AtomicU64::new(0),
+                checks: AtomicU64::new(0),
+                lease_ends: Mutex::new(None),
+                keeps_old_lease: AtomicBool::new(false),
+                checks_unknown: AtomicBool::new(false),
+                checks_fail: AtomicBool::new(false),
             }
         }
 
@@ -1224,18 +1384,133 @@ mod forwarder_tests {
             _service: &WanService,
             _local_ip: IpAddr,
             _port: u16,
-            _lease_duration: Duration,
+            lease_duration: Duration,
         ) -> anyhow::Result<()> {
             self.mappings.fetch_add(1, Ordering::SeqCst);
             if self.hangs.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
             if self.accepts.load(Ordering::SeqCst) {
+                let now = Instant::now();
+                let mut ends = self.lease_ends.lock().unwrap();
+                let held = ends.is_some_and(|at| at > now);
+                if !(held && self.keeps_old_lease.load(Ordering::SeqCst)) {
+                    *ends = Some(now + lease_duration);
+                }
                 Ok(())
             } else {
                 anyhow::bail!("failed port forwarding: 500 Internal Server Error")
             }
         }
+
+        async fn check_port_mapping(
+            &self,
+            _service: &WanService,
+            _local_ip: IpAddr,
+            _port: u16,
+        ) -> anyhow::Result<MappingCheck> {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            if self.checks_fail.load(Ordering::SeqCst) {
+                anyhow::bail!("error sending");
+            }
+            if self.checks_unknown.load(Ordering::SeqCst) {
+                return Ok(MappingCheck::Unknown);
+            }
+            let now = Instant::now();
+            Ok(match *self.lease_ends.lock().unwrap() {
+                Some(at) if at > now => MappingCheck::Held(Some(at - now)),
+                _ => MappingCheck::Missing,
+            })
+        }
+    }
+
+    /// What librqbit's session asks for: a long lease, looked after quietly.
+    fn long_lease() -> UpnpPortForwarderOptions {
+        UpnpPortForwarderOptions {
+            lease_duration: Duration::from_secs(7200),
+            check_interval: Some(Duration::from_secs(600)),
+            discover_interval_found: Some(Duration::from_secs(1800)),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_lease_is_renewed_hourly_and_searched_for_rarely() {
+        let router = &FakeRouter::new(true, true);
+        with_forwarder(router, long_lease(), |_| async {
+            sleep_until_secs(router.start, 4 * 3600 - 10).await;
+            assert_eq!(router.mappings.load(Ordering::SeqCst), 4);
+            assert_eq!(router.searched_at_secs().len(), 8);
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mapping_the_router_forgot_is_added_again_at_the_next_check() {
+        let router = &FakeRouter::new(true, true);
+        with_forwarder(router, long_lease(), |state| async move {
+            sleep_until_secs(router.start, 700).await;
+            assert_eq!(router.mappings.load(Ordering::SeqCst), 1);
+            *router.lease_ends.lock().unwrap() = None;
+            sleep_until_secs(router.start, 1201).await;
+            assert_eq!(router.mappings.load(Ordering::SeqCst), 2);
+            assert!(state.borrow().port(PORT).unwrap().held);
+        })
+        .await
+    }
+
+    /// As the Keenetic does: a renewal leaves the mapping to end when it would have.
+    #[tokio::test(start_paused = true)]
+    async fn lease_a_renewal_does_not_extend_is_taken_again_when_it_ends() {
+        let router = &FakeRouter::new(true, true);
+        router.keeps_old_lease.store(true, Ordering::SeqCst);
+        with_forwarder(router, long_lease(), |state| async move {
+            // Added at 0, renewed at 3600, still ends at 7200.
+            sleep_until_secs(router.start, 7190).await;
+            assert!(state.borrow().port(PORT).unwrap().held);
+            sleep_until_secs(router.start, 7210).await;
+            assert!(state.borrow().port(PORT).unwrap().held);
+            let ends = router.lease_ends.lock().unwrap().unwrap();
+            assert!(ends > router.start + Duration::from_secs(7200 * 2 - 1));
+            assert!(router.mappings.load(Ordering::SeqCst) <= 4);
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_that_cannot_be_asked_is_only_renewed() {
+        let router = &FakeRouter::new(true, true);
+        router.checks_unknown.store(true, Ordering::SeqCst);
+        with_forwarder(router, long_lease(), |_| async {
+            sleep_until_secs(router.start, 3 * 3600 - 10).await;
+            assert_eq!(router.mappings.load(Ordering::SeqCst), 3);
+            assert_eq!(router.searched_at_secs().len(), 6);
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_that_does_not_answer_a_check_is_searched_for_soon() {
+        let router = &FakeRouter::new(true, true);
+        router.checks_fail.store(true, Ordering::SeqCst);
+        with_forwarder(router, long_lease(), |_| async {
+            sleep_until_secs(router.start, 700).await;
+            assert_eq!(router.searched_at_secs(), [0, 660]);
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_long_lease_is_asked_for_again_at_the_check_interval() {
+        let router = &FakeRouter::new(true, false);
+        with_forwarder(router, long_lease(), |state| async move {
+            sleep_until_secs(router.start, 590).await;
+            assert_eq!(router.mappings.load(Ordering::SeqCst), 1);
+            router.accepts.store(true, Ordering::SeqCst);
+            sleep_until_secs(router.start, 601).await;
+            assert!(state.borrow().port(PORT).unwrap().held);
+        })
+        .await
     }
 
     /// Runs the forwarder against `router` while `body` runs, then returns
@@ -2008,6 +2283,69 @@ mod wan_ppp_tests {
         );
         assert!(seen[0].contains("<NewLeaseDuration>60</NewLeaseDuration>"));
         assert!(seen[1].contains("<NewLeaseDuration>0</NewLeaseDuration>"));
+    }
+
+    #[tokio::test]
+    async fn check_reads_what_the_gateway_says_about_the_mapping() {
+        use crate::{MappingCheck, check_port_mapping};
+        let entry = |client: &str, lease: &str| {
+            format!(
+                "<NewInternalPort>6881</NewInternalPort><NewInternalClient>{client}</NewInternalClient><NewEnabled>1</NewEnabled><NewLeaseDuration>{lease}</NewLeaseDuration>"
+            )
+        };
+        for (code, body, want) in [
+            (
+                200,
+                entry("192.168.1.2", "3000"),
+                MappingCheck::Held(Some(std::time::Duration::from_secs(3000))),
+            ),
+            (200, entry("192.168.1.2", "0"), MappingCheck::Held(None)),
+            (200, entry("192.168.1.9", "3000"), MappingCheck::Missing),
+            (
+                500,
+                "<errorCode>714</errorCode>".to_owned(),
+                MappingCheck::Missing,
+            ),
+            (
+                500,
+                "<errorCode>401</errorCode>".to_owned(),
+                MappingCheck::Unknown,
+            ),
+            (200, String::new(), MappingCheck::Unknown),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let service = WanService {
+                control_url: Url::parse(&format!("http://{}/ctl", listener.local_addr().unwrap()))
+                    .unwrap(),
+                service_type: SERVICE_TYPE_WAN_PPP_CONNECTION,
+            };
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !String::from_utf8_lossy(&req).contains("</s:Envelope>") {
+                    let mut b = [0u8; 4096];
+                    let n = s.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    req.extend_from_slice(&b[..n]);
+                }
+                let answer = format!(
+                    "HTTP/1.1 {code} X\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(answer.as_bytes()).await.unwrap();
+                String::from_utf8(req).unwrap()
+            });
+            let got = check_port_mapping(&service, "192.168.1.2".parse().unwrap(), "TCP", 6881)
+                .await
+                .unwrap();
+            assert_eq!(got, want);
+            assert!(
+                server
+                    .await
+                    .unwrap()
+                    .contains("GetSpecificPortMappingEntry")
+            );
+        }
     }
 
     #[tokio::test]
