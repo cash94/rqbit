@@ -133,6 +133,17 @@ impl PeerStates {
         Some(p)
     }
 
+    /// Drop the entry of an incoming connection that has ended, unless its address is one
+    /// we can dial. A peer usually dials us from a new port every time, so the entry can
+    /// never be used again, and a peer that keeps coming back would leave one per visit.
+    pub fn forget_gone_incoming(&self, handle: PeerHandle) -> bool {
+        self.drop_peer_if(handle, |p| {
+            matches!(p.get_state(), PeerState::Dead | PeerState::NotNeeded)
+                && p.outgoing_address != Some(p.addr)
+        })
+        .is_some()
+    }
+
     pub fn is_peer_not_interested_and_has_full_torrent(
         &self,
         handle: PeerHandle,
@@ -305,6 +316,36 @@ mod tests {
         assert_eq!(peers.stats().connecting, 0);
         // Live by now: nothing takes that over.
         assert!(!incoming(true));
+    }
+
+    #[test]
+    fn a_gone_incoming_peer_is_forgotten_unless_its_address_can_be_dialled() {
+        let peers = make_peer_states();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ephemeral: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        peers.states.insert(
+            ephemeral,
+            Peer::new_live_for_incoming_connection(
+                ephemeral,
+                Id20::default(),
+                tx,
+                &peers,
+                ConnectionKind::Tcp,
+            ),
+        );
+        // Named by a tracker before it dialled us from the same port.
+        let (known, _rx) = add_live_peer(&peers, "127.0.0.1:1234");
+
+        // Still connected, or connected again since: not ours to drop.
+        assert!(!peers.forget_gone_incoming(ephemeral));
+        assert_eq!(peers.stats().live, 2);
+
+        for addr in [ephemeral, known] {
+            peers.with_peer_mut(addr, "test", |p| p.set_state(PeerState::Dead, &peers));
+        }
+        assert!(peers.forget_gone_incoming(ephemeral));
+        assert!(!peers.forget_gone_incoming(known));
+        assert_eq!((peers.stats().dead, peers.states.len()), (1, 1));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod e2e;
 mod e2e_another_local_client;
 mod e2e_have;
+mod e2e_incoming_table;
 mod e2e_padded_files;
 mod e2e_pause;
 mod e2e_peer_limit;

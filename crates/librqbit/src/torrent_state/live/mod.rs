@@ -751,6 +751,7 @@ impl TorrentStateLive {
             ) => {r}
         };
 
+        let addr = handler.addr;
         match res {
             // We disconnected the peer ourselves as we don't need it
             Ok(()) => {
@@ -761,6 +762,7 @@ impl TorrentStateLive {
                 handler.on_peer_died(Some(e))?;
             }
         };
+        self.peers.forget_gone_incoming(addr);
         drop(permit);
         Ok(())
     }
