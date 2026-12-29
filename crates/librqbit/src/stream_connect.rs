@@ -138,7 +138,12 @@ pub(crate) struct StreamConnector {
     /// Peers that took us only encrypted (MSE): dialled encrypted first next time.
     mse_peers: parking_lot::Mutex<std::collections::HashSet<SocketAddr>>,
     dials: std::sync::atomic::AtomicUsize,
+    /// Second connections to peers that do not answer the first, over the whole session:
+    /// a queue of silent peers must not double the number of open sockets.
+    pub handshake_retries: tokio::sync::Semaphore,
 }
+
+const MAX_HANDSHAKE_RETRIES: usize = 16;
 
 /// One dial in this many tries uTP before TCP: introductions through NATs (BEP 55) work
 /// only over uTP connections, and with TCP always first there would be hardly any.
@@ -181,6 +186,7 @@ impl StreamConnector {
             ipv4_only: config.ipv4_only,
             mse_peers: Default::default(),
             dials: Default::default(),
+            handshake_retries: tokio::sync::Semaphore::new(MAX_HANDSHAKE_RETRIES),
         })
     }
 
@@ -224,6 +230,9 @@ impl StreamConnector {
             ),
         )
         .await
+        .inspect(|s| {
+            let _ = s.set_nodelay(true);
+        })
     }
 
     pub fn prefers_mse(&self, addr: &SocketAddr) -> bool {
@@ -276,6 +285,36 @@ impl StreamConnector {
             .map_err(Error::UtpConnect)?
             .split();
         Ok((ConnectionKind::Utp, Box::new(r), Box::new(w)))
+    }
+
+    /// Over the given transport and nothing else.
+    pub async fn connect_over(
+        &self,
+        kind: ConnectionKind,
+        addr: SocketAddr,
+    ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
+        match kind {
+            ConnectionKind::Tcp => {
+                let (r, w) = self
+                    .tcp_connect(addr)
+                    .await
+                    .map_err(Error::TcpConnect)?
+                    .into_split();
+                Ok((kind, Box::new(r), Box::new(w)))
+            }
+            ConnectionKind::Utp => self.connect_utp(addr).await,
+            // With a proxy `connect` knows no other way.
+            ConnectionKind::Socks => self.connect(addr).await,
+        }
+    }
+
+    /// The transport to try when a connection over `kind` stays silent.
+    pub fn other_transport(&self, kind: ConnectionKind) -> Option<ConnectionKind> {
+        match kind {
+            ConnectionKind::Tcp if self.utp_socket.is_some() => Some(ConnectionKind::Utp),
+            ConnectionKind::Utp if self.enable_tcp => Some(ConnectionKind::Tcp),
+            _ => None,
+        }
     }
 
     pub async fn connect(

@@ -6,6 +6,7 @@ mod e2e_padded_files;
 mod e2e_pause;
 mod e2e_peer_limit;
 mod e2e_piece_reclaim;
+mod e2e_silent_peer;
 mod e2e_stream;
 mod e2e_thin_swarm;
 mod e2e_unadvertised_pieces;

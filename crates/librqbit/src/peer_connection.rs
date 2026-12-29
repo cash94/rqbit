@@ -35,7 +35,7 @@ use crate::{
 
 pub trait PeerConnectionHandler {
     fn on_connected(&self, _connection_time: Duration) {}
-    /// The peer took us only encrypted (MSE), after hanging up on plaintext.
+    /// The peer took us encrypted (MSE), after hanging up on plaintext or not answering it.
     fn on_encrypted_only(&self) {}
     /// Nothing is asked of the peer (no requests in flight), so its silence is
     /// not a stall: see [`ReadBuf::read_message_patient`].
@@ -120,6 +120,34 @@ pub(crate) struct PeerConnection<H> {
 
 /// How long a dial through a NAT may take: the first SYNs open the way and are lost.
 const HOLEPUNCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long a connected peer may leave our handshake unanswered before it is asked
+/// another way: see [`PeerConnection::greet`].
+const HANDSHAKE_SILENCE: Duration = Duration::from_secs(2);
+
+/// Block requests are 17 bytes each; this many still fit in one packet.
+const MAX_REQUESTS_PER_WRITE: usize = 64;
+
+type Socket = (ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite);
+
+/// A connection with the handshakes swapped, and what was read past the peer's.
+type Greeted = (
+    ConnectionKind,
+    BoxAsyncReadVectored,
+    BoxAsyncWrite,
+    ReadBuf,
+    Handshake,
+    Box<[u8; MAX_MSG_LEN]>,
+);
+
+fn hung_up(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::PeerDisconnectedReadingHandshake
+            | Error::ReadHandshake(_)
+            | Error::WriteHandshake(_)
+    )
+}
 
 #[cfg(not(feature = "miri"))]
 pub(crate) async fn with_timeout<T>(
@@ -268,30 +296,15 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         .await
     }
 
-    /// Connects and swaps handshakes, encrypted (MSE) or not.
-    async fn connect_and_handshake(
-        &self,
-        encrypted: bool,
-    ) -> Result<(
-        ConnectionKind,
-        BoxAsyncReadVectored,
-        BoxAsyncWrite,
-        ReadBuf,
-        Handshake,
-        Box<[u8; MAX_MSG_LEN]>,
-    )> {
-        use tokio::io::AsyncWriteExt;
-        let rwtimeout = self
-            .options
-            .read_write_timeout
-            .unwrap_or_else(|| Duration::from_secs(10));
+    /// Connects over the given transport, or whichever answers first if there is none.
+    async fn open(&self, kind: Option<ConnectionKind>) -> Result<Socket> {
         let connect_timeout = self
             .options
             .connect_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = if self.utp_only {
+        let socket = if self.utp_only {
             with_timeout(
                 "connecting",
                 connect_timeout.max(HOLEPUNCH_CONNECT_TIMEOUT),
@@ -299,14 +312,23 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             )
             .await?
         } else {
-            with_timeout(
-                "connecting",
-                connect_timeout,
-                self.connector.connect(self.addr),
-            )
+            with_timeout("connecting", connect_timeout, async {
+                match kind {
+                    Some(kind) => self.connector.connect_over(kind, self.addr).await,
+                    None => self.connector.connect(self.addr).await,
+                }
+            })
             .await?
         };
         self.handler.on_connected(now.elapsed());
+        Ok(socket)
+    }
+
+    /// Swaps handshakes over a new connection, encrypted (MSE) or not.
+    async fn handshake(&self, socket: Socket, encrypted: bool) -> Result<Greeted> {
+        use tokio::io::AsyncWriteExt;
+        let rwtimeout = self.rwtimeout();
+        let (ckind, mut read, mut write) = socket;
 
         if encrypted {
             let e = crate::mse::initiate(
@@ -339,30 +361,107 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         Ok((ckind, read, write, read_buf, h, write_buf))
     }
 
+    fn rwtimeout(&self) -> Duration {
+        self.options
+            .read_write_timeout
+            .unwrap_or_else(|| Duration::from_secs(10))
+    }
+
+    /// Another connection to a silent peer, encrypted and `delay` from now.
+    async fn retry_silent(&self, kind: ConnectionKind, delay: Duration) -> Result<Greeted> {
+        tokio::time::sleep(delay).await;
+        let _permit = self.connector.handshake_retries.acquire().await;
+        let socket = self.open(Some(kind)).await?;
+        self.handshake(socket, true).await
+    }
+
+    /// Plaintext first. A peer that hangs up on it may take only encrypted connections
+    /// (MSE): ask again encrypted, and remember it for next time.
+    ///
+    /// Silence is what a network that drops BitTorrent it recognizes looks like, so then
+    /// more connections go out next to the first: encrypted, and a little later encrypted
+    /// over the other transport. The first stays, as the peer may only be slow, and the
+    /// time it is given is all the time there is: a dead peer holds its slot no longer.
+    async fn greet(&self) -> Result<Greeted> {
+        let mse_first = self.connector.prefers_mse(&self.addr);
+        let socket = self.open(None).await?;
+        let kind = socket.0;
+        let first = self.handshake(socket, mse_first);
+        tokio::pin!(first);
+
+        let early = tokio::select! {
+            r = &mut first => Some(r),
+            _ = tokio::time::sleep(HANDSHAKE_SILENCE) => None,
+        };
+        let res = match early {
+            Some(Err(e)) if !mse_first && hung_up(&e) => {
+                let retry = async {
+                    let socket = self.open(None).await?;
+                    self.handshake(socket, true).await
+                };
+                return match retry.await {
+                    Ok(r) => {
+                        self.took_encrypted();
+                        Ok(r)
+                    }
+                    Err(_) => Err(e),
+                };
+            }
+            Some(r) => return r,
+            None => {
+                let mut retries = Vec::with_capacity(2);
+                if !mse_first {
+                    retries.push(Box::pin(self.retry_silent(kind, Duration::ZERO)));
+                }
+                if !self.utp_only
+                    && let Some(other) = self.connector.other_transport(kind)
+                {
+                    let delay = if mse_first {
+                        Duration::ZERO
+                    } else {
+                        HANDSHAKE_SILENCE
+                    };
+                    retries.push(Box::pin(self.retry_silent(other, delay)));
+                }
+                if retries.is_empty() {
+                    return first.await;
+                }
+                let retries = with_timeout(
+                    "handshake retry",
+                    self.rwtimeout(),
+                    futures::future::select_ok(retries).map_ok(|(r, _)| r),
+                );
+                tokio::pin!(retries);
+                tokio::select! {
+                    biased;
+                    r = &mut first => match r {
+                        Err(e) if hung_up(&e) => retries.await.map_err(|_| e),
+                        r => return r,
+                    },
+                    r = &mut retries => match r {
+                        Ok(r) => Ok(r),
+                        Err(_) => return first.await,
+                    },
+                }
+            }
+        };
+        if res.is_ok() && !mse_first {
+            self.took_encrypted();
+        }
+        res
+    }
+
+    fn took_encrypted(&self) {
+        self.connector.remember_mse(self.addr);
+        self.handler.on_encrypted_only();
+    }
+
     pub async fn manage_peer_outgoing(
         &self,
         outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
         have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
     ) -> Result<()> {
-        // Plaintext first. A peer that hangs up on it may take only encrypted
-        // connections (MSE): ask again encrypted, and remember it for next time.
-        let mse_first = self.connector.prefers_mse(&self.addr);
-        let res = match self.connect_and_handshake(mse_first).await {
-            Err(
-                e @ (Error::PeerDisconnectedReadingHandshake
-                | Error::ReadHandshake(_)
-                | Error::WriteHandshake(_)),
-            ) if !mse_first => match self.connect_and_handshake(true).await {
-                Ok(r) => {
-                    self.connector.remember_mse(self.addr);
-                    self.handler.on_encrypted_only();
-                    Ok(r)
-                }
-                Err(_) => Err(e),
-            },
-            r => r,
-        };
-        let (ckind, read, write, read_buf, h, write_buf) = res?;
+        let (ckind, read, write, read_buf, h, write_buf) = self.greet().await?;
 
         async move {
             let handshake_supports_extended = h.supports_extended();
@@ -476,9 +575,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             }
 
             let mut broadcast_closed = false;
+            // Taken off the channel while collecting block requests, and next in turn.
+            let mut held: Option<WriterRequest> = None;
 
             loop {
                 let req = loop {
+                    if let Some(req) = held.take() {
+                        break req;
+                    }
                     break tokio::select! {
                         r = have_broadcast.recv(), if !broadcast_closed => match r {
                             Ok(id) => {
@@ -526,7 +630,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         .unwrap_or_default()
                 };
 
-                let len = match req {
+                let collect_requests = matches!(req, WriterRequest::Message(Message::Request(_)));
+
+                let mut len = match req {
                     // Queued by the upload scheduler before the switch went off, and behind
                     // the Choke that told the peer its requests are dropped.
                     WriterRequest::ReadChunkRequest(_) if am_choking => continue,
@@ -605,6 +711,23 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         }
                     }
                 };
+
+                // Without Nagle every write is a packet, and requests come in runs: those
+                // already queued go out together.
+                if collect_requests {
+                    for _ in 1..MAX_REQUESTS_PER_WRITE {
+                        match outgoing_chan.try_recv() {
+                            Ok(WriterRequest::Message(msg @ Message::Request(_))) => {
+                                len += msg.serialize(&mut write_buf[len..], ext_msg_ids)?;
+                            }
+                            Ok(other) => {
+                                held = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
 
                 with_timeout(
                     "writing",

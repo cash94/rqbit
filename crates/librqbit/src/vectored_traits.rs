@@ -65,7 +65,16 @@ impl AsyncReadVectored for librqbit_utp::UtpStreamReadHalf {
         cx: &mut std::task::Context<'_>,
         vec: &mut [IoSliceMut<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        librqbit_utp::UtpStreamReadHalf::poll_read_vectored(self, cx, vec)
+        // librqbit_utp advances the slices it fills, and the caller still needs its own:
+        // MseReader decrypts what was read into them.
+        let mut slices = vec.iter_mut();
+        let mut own = [slices.next(), slices.next()].map(|s| {
+            IoSliceMut::new(match s {
+                Some(s) => s,
+                None => &mut [],
+            })
+        });
+        librqbit_utp::UtpStreamReadHalf::poll_read_vectored(self, cx, &mut own)
     }
 }
 
