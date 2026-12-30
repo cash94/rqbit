@@ -18,7 +18,12 @@ pub struct ReadBuf {
     buf: Box<[u8; BUFLEN]>,
     start: usize,
     len: usize,
+    /// What the socket was last asked to gather before waking us.
+    low_water: usize,
 }
+
+/// The rest of a message shorter than this is not worth a syscall to wait for whole.
+const LOW_WATER_MIN: usize = 2048;
 
 /// Advance by N bytes. A macro so that existing field-level
 /// borrows are understood by the borrow checker.
@@ -44,6 +49,17 @@ impl ReadBuf {
             buf: Box::new([0u8; BUFLEN]),
             start: 0,
             len: 0,
+            low_water: 1,
+        }
+    }
+
+    /// Nothing can be done with a part of a block, so once its length is known the
+    /// socket is asked to wake us when the rest of it is there, not on every packet.
+    fn wait_for(&mut self, conn: &BoxAsyncReadVectored, bytes: usize) {
+        let bytes = if bytes < LOW_WATER_MIN { 1 } else { bytes };
+        if bytes != self.low_water {
+            self.low_water = bytes;
+            conn.set_low_water(bytes);
         }
     }
 
@@ -219,6 +235,10 @@ impl ReadBuf {
                                 need_additional_bytes: need_additional_bytes as u16,
                             });
                         }
+                        if self.len == 0 {
+                            self.start = 0;
+                        }
+                        self.wait_for(conn, need_additional_bytes);
                         let size = loop {
                             match with_timeout(
                                 "reading",
@@ -232,6 +252,17 @@ impl ReadBuf {
                                     if idle() && started.elapsed() < idle_max =>
                                 {
                                     continue;
+                                }
+                                // A slow peer may have sent a part of it: that is not silence.
+                                Err(Error::Timeout(_)) if self.low_water > 1 => {
+                                    self.wait_for(conn, 1);
+                                    let mut vec = self.unfilled_ioslices();
+                                    break with_timeout(
+                                        "reading",
+                                        Duration::from_millis(100),
+                                        conn.read_vectored(&mut vec).map_err(Error::Write),
+                                    )
+                                    .await?;
                                 }
                                 r => break r?,
                             }

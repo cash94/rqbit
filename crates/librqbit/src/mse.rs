@@ -233,6 +233,10 @@ impl AsyncRead for MseReader {
 }
 
 impl AsyncReadVectored for MseReader {
+    fn set_low_water(&self, bytes: usize) {
+        self.inner.set_low_water(bytes)
+    }
+
     fn poll_read_vectored(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

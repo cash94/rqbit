@@ -2728,6 +2728,9 @@ enum Next {
 /// would carry.
 const IDLE_BACKSTOP: Duration = Duration::from_secs(30);
 
+/// How many freed request slots to wait for before asking the peer for more.
+const MAX_REFILL: usize = 8;
+
 /// In which order the chunks of a share are asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Order {
@@ -3286,14 +3289,18 @@ impl PeerHandler {
     }
 
     async fn wait_for_request_slot(&self) {
+        // Once the pipeline is full, refill it a few requests at a time: one for every
+        // chunk that lands is a packet and a round of wake-ups each.
+        let mut room = 1;
         loop {
             let Some(notify) = self.request_slots_changed() else {
                 return;
             };
             let notified = notify.notified();
-            if self.can_send_request() {
+            if self.can_send_request(room) {
                 return;
             }
+            room = MAX_REFILL;
             notified.await;
         }
     }
@@ -4274,7 +4281,9 @@ impl PeerHandler {
             .with_live(self.addr, |live| live.requested_inflight_count())
     }
 
-    fn can_send_request(&self) -> bool {
+    /// `room`: how many slots at once to wait for, at most a sixteenth of the window, so
+    /// that a short pipeline is still refilled chunk by chunk and never runs dry.
+    fn can_send_request(&self, room: usize) -> bool {
         let (i_am_choked, request_window) = {
             let flow = self.lock_flow_control("can_send_request");
             (flow.i_am_choked, flow.request_window)
@@ -4293,7 +4302,8 @@ impl PeerHandler {
                 } else {
                     request_window
                 };
-                live.requested_inflight_count() < window
+                let room = room.min(window / 16).max(1);
+                live.requested_inflight_count() + room <= window
             })
             .unwrap_or(false)
     }
