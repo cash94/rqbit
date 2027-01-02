@@ -63,15 +63,30 @@
 /// passkey. A public root program is both sufficient and the conservative
 /// choice for it. Someone who does need a private CA can build without
 /// `rust-tls`, or hand librqbit's `SessionOptions` a proxy.
+///
+/// # Who does the cryptography
+///
+/// ring, for the whole process: [`install_crypto_provider`].
 #[allow(clippy::disallowed_methods)] // the one door clippy.toml points everyone to
 pub fn http_client_builder() -> reqwest::ClientBuilder {
     #[allow(unused_mut)]
     let mut builder = reqwest::ClientBuilder::new();
     #[cfg(all(feature = "rust-tls", not(feature = "default-tls")))]
     {
+        install_crypto_provider();
         builder = builder.tls_certs_only(mozilla_roots());
     }
     builder
+}
+
+/// Make ring the process's rustls provider, unless the embedder has chosen one. reqwest is
+/// built without a provider of its own -- aws-lc would be a second crypto library in the
+/// binary -- and a client built before this has been called panics.
+#[cfg(all(feature = "rust-tls", not(feature = "default-tls")))]
+pub fn install_crypto_provider() {
+    // Fails only when there is one already.
+    #[allow(deprecated)] // for want of post-quantum key exchange, which no tracker asks for
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Mozilla's roots as reqwest certificates. Each is a constant DER blob and

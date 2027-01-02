@@ -150,7 +150,13 @@ const MAX_HANDSHAKE_RETRIES: usize = 16;
 const UTP_FIRST_EVERY: usize = 4;
 
 /// What the transport that is not preferred waits before it is tried too.
-const SECOND_TRANSPORT_DELAY: Duration = Duration::from_secs(1);
+const SECOND_TRANSPORT_DELAY: Duration = Duration::from_millis(250);
+
+/// What TCP waits in a dial that prefers uTP. Over the same path uTP wins with any head
+/// start; and a near peer that has no uTP must not wait so long that farther ones take all
+/// the places ([`crate::ManagedTorrent::set_live_limit`]): one dial in four did, and now and
+/// then it was the one to the fastest peer of the swarm.
+const UTP_HEAD_START: Duration = Duration::from_millis(50);
 
 /// The uTP socket sends a SYN once, so a lost one -- and the first one through a NAT
 /// usually is -- takes a new attempt.
@@ -347,7 +353,7 @@ impl StreamConnector {
             ));
         }
 
-        // Try to connect over TCP first. If in 1 second we haven't connected, try uTP also (if configured).
+        // Try to connect over TCP first. If in SECOND_TRANSPORT_DELAY we haven't connected, try uTP also (if configured).
         // Whoever connects first wins. Some dials go the other way round: UTP_FIRST_EVERY.
         let utp_first = self.enable_tcp
             && self.utp_socket.is_some()
@@ -365,7 +371,7 @@ impl StreamConnector {
             if utp_first {
                 tokio::select! {
                     _ = utp_failed_notify.notified() => {},
-                    _ = tokio::time::sleep(SECOND_TRANSPORT_DELAY) => {}
+                    _ = tokio::time::sleep(UTP_HEAD_START) => {}
                 }
             }
             let conn = self.tcp_connect(addr).await?;
@@ -383,7 +389,7 @@ impl StreamConnector {
 
             // Give TCP priority as it's more mature and simpler.
             if self.enable_tcp && !utp_first {
-                // wait until either 1 second has passed or TCP failed.
+                // wait until either SECOND_TRANSPORT_DELAY has passed or TCP failed.
                 tokio::select! {
                     _ = tcp_failed_notify.notified() => {},
                     _ = tokio::time::sleep(SECOND_TRANSPORT_DELAY) => {}

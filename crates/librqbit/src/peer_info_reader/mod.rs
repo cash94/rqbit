@@ -10,7 +10,6 @@ use librqbit_core::{
     lengths::{ChunkInfo, last_element_size},
     torrent_metainfo::TorrentMetaV1Info,
 };
-use parking_lot::{Mutex, RwLock};
 use peer_binary_protocol::{
     DoubleBufHelper, Handshake, MAX_MSG_LEN, MSGID_EXTENDED, MY_EXTENDED_UT_METADATA, Message,
     extended::{
@@ -20,17 +19,12 @@ use peer_binary_protocol::{
     },
 };
 use sha1w::{ISha1, Sha1};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::mpsc::UnboundedSender,
-};
-use tracing::trace;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     mse::MseReader,
-    peer_connection::{
-        PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
-    },
+    peer_connection::{PeerConnection, PeerConnectionHandler, PeerConnectionOptions},
     session::CheckedIncomingConnection,
     spawn_utils::BlockingSpawner,
     stream_connect::{ConnectionKind, StreamConnector},
@@ -41,9 +35,12 @@ use crate::{
 const MAX_INCOMING_FRAME: usize = 2 * 1024 * 1024;
 const INCOMING_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Read the metadata from a peer that dialled us, and give the connection back: a seeder
-/// behind a NAT cannot be dialled, so hanging up on it once we have the metadata would
-/// leave the torrent without it until it calls again.
+/// Read the metadata from a peer, and give the connection back: a seeder behind a NAT
+/// cannot be dialled, so hanging up on it once we have the metadata would leave the torrent
+/// without it until it calls again, and one we dialled took several round trips to get here.
+///
+/// Once `found` is cancelled another peer has sent the metadata, and the connection comes
+/// back at once, without it.
 ///
 /// Everything but the metadata itself (its extended handshake, bitfield, unchoke) is put
 /// back in front of the stream, for the live torrent to read.
@@ -53,18 +50,27 @@ pub(crate) async fn read_metainfo_from_incoming(
     info_hash: Id20,
     announce_port: Option<u16>,
     client_name_and_version: String,
-) -> anyhow::Result<(TorrentAndInfoBytes, CheckedIncomingConnection)> {
-    if !conn.handshake.supports_extended() {
-        anyhow::bail!("this peer does not support extended handshaking");
-    }
+    found: CancellationToken,
+) -> anyhow::Result<(Option<TorrentAndInfoBytes>, CheckedIncomingConnection)> {
     let mut out = vec![0u8; MAX_MSG_LEN];
-    let n = Handshake::new(info_hash, peer_id).serialize_unchecked_len(&mut out);
-    conn.writer.write_all(&out[..n]).await?;
+    if !conn.greeted {
+        let n = Handshake::new(info_hash, peer_id).serialize_unchecked_len(&mut out);
+        conn.writer.write_all(&out[..n]).await?;
+        conn.greeted = true;
+    }
+    if !conn.handshake.supports_extended() {
+        // It can still send pieces.
+        found.cancelled().await;
+        return Ok((None, conn));
+    }
     let mut hs = ExtendedHandshake::new();
     hs.v = Some(ByteBuf(client_name_and_version.as_bytes()));
     hs.p = announce_port.map(u32::from);
     let n =
         Message::Extended(ExtendedMessage::Handshake(hs)).serialize(&mut out, &Default::default)?;
+    // Whoever has the metadata likely has the pieces: by the time we can ask for them it
+    // should have let us.
+    let n = n + Message::Interested.serialize(&mut out[n..], &Default::default)?;
     conn.writer.write_all(&out[..n]).await?;
 
     let mut inbox = conn.read_buf.take_unread();
@@ -132,13 +138,19 @@ pub(crate) async fn read_metainfo_from_incoming(
                     .map_err(|e| e.into_kind())?;
                 replay.append(&mut inbox);
                 conn.reader = Box::new(MseReader::plain_with_prefix(conn.reader, replay));
-                conn.greeted = true;
-                return Ok(((info, ByteBufOwned(buf)), conn));
+                return Ok((Some((info, ByteBufOwned(buf))), conn));
             }
         }
-        let n = tokio::time::timeout(INCOMING_READ_TIMEOUT, conn.reader.read(&mut out))
-            .await
-            .context("timeout reading metadata")??;
+        let n = tokio::select! {
+            r = tokio::time::timeout(INCOMING_READ_TIMEOUT, conn.reader.read(&mut out)) => {
+                r.context("timeout reading metadata")??
+            }
+            _ = found.cancelled() => {
+                replay.append(&mut inbox);
+                conn.reader = Box::new(MseReader::plain_with_prefix(conn.reader, replay));
+                return Ok((None, conn));
+            }
+        };
         if n == 0 {
             anyhow::bail!("peer disconnected before its metadata");
         }
@@ -146,48 +158,26 @@ pub(crate) async fn read_metainfo_from_incoming(
     }
 }
 
-pub(crate) async fn read_metainfo_from_peer(
+/// Dial a peer and swap handshakes with it. The connection is then asked for the metadata
+/// like one that came in, and like one that came in it goes to the torrent afterwards.
+pub(crate) async fn dial(
     addr: SocketAddr,
     peer_id: Id20,
     info_hash: Id20,
     peer_connection_options: Option<PeerConnectionOptions>,
-    spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
-    client_name_and_version: String,
-) -> anyhow::Result<TorrentAndInfoBytes> {
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
-        Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
-    >();
-    let (writer_tx, writer_rx) = tokio::sync::mpsc::unbounded_channel::<WriterRequest>();
-    let handler = Handler {
-        addr,
-        info_hash,
-        writer_tx,
-        result_tx: Mutex::new(Some(result_tx)),
-        locked: RwLock::new(None),
-        client_name_and_version,
-    };
+) -> anyhow::Result<CheckedIncomingConnection> {
     let connection = PeerConnection::new(
         addr,
         info_hash,
         peer_id,
-        handler,
+        DialOnly,
         peer_connection_options,
-        spawner,
+        // Nothing is read from or written to a disk here.
+        BlockingSpawner::new(1),
         connector,
     );
-
-    let result_reader = result_rx;
-    let (_, brx) = tokio::sync::broadcast::channel(1);
-    let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
-
-    tokio::select! {
-        result = result_reader => Ok(result??),
-        whatever = connection_runner => match whatever {
-            Ok(_) => anyhow::bail!("connection runner completed first"),
-            Err(e) => Err(e.into())
-        }
-    }
+    Ok(connection.dial_for_metadata().await?)
 }
 
 #[derive(Default)]
@@ -265,116 +255,30 @@ impl HandlerLocked {
 
 pub type TorrentAndInfoBytes = (TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned);
 
-struct Handler {
-    addr: SocketAddr,
-    info_hash: Id20,
-    writer_tx: UnboundedSender<WriterRequest>,
-    result_tx: Mutex<
-        Option<
-            tokio::sync::oneshot::Sender<Result<TorrentAndInfoBytes, bencode::DeserializeError>>,
-        >,
-    >,
-    locked: RwLock<Option<HandlerLocked>>,
-    client_name_and_version: String,
-}
+/// For [`dial`]: the connection is handed over before any message is read from it.
+struct DialOnly;
 
-impl PeerConnectionHandler for Handler {
+impl PeerConnectionHandler for DialOnly {
     fn should_send_bitfield(&self) -> bool {
         false
     }
-
     fn serialize_bitfield_message_to_buf(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
         Ok(0)
     }
-
-    fn on_handshake(&self, handshake: Handshake, _kind: ConnectionKind) -> anyhow::Result<()> {
-        if !handshake.supports_extended() {
-            anyhow::bail!(
-                "this peer does not support extended handshaking, which is a prerequisite to download metadata"
-            )
-        }
+    fn on_handshake(&self, _handshake: Handshake, _kind: ConnectionKind) -> anyhow::Result<()> {
         Ok(())
     }
-
-    async fn on_received_message(&self, msg: Message<'_>) -> anyhow::Result<()> {
-        trace!("{}: received message: {:?}", self.addr, msg);
-
-        if let Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Data(utdata))) = msg {
-            let piece_ready = self
-                .locked
-                .write()
-                .as_mut()
-                .unwrap()
-                .record_piece(&utdata, &self.info_hash)?;
-            if piece_ready {
-                let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
-                let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
-                    .map(|i| {
-                        use clone_to_owned::CloneToOwned;
-                        i.clone_to_owned(Some(&buf))
-                    })
-                    .map_err(|e| {
-                        trace!("error deserializing TorrentMetaV1Info: {e:#}");
-                        e.into_kind()
-                    })
-                    .map(|i| (i, ByteBufOwned(buf)));
-
-                self.result_tx
-                    .lock()
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("oneshot is consumed"))?
-                    .send(info)
-                    .map_err(|_| {
-                        anyhow::anyhow!("torrent info deserialized, but consumer closed")
-                    })?;
-            }
-        }
+    fn on_extended_handshake(&self, _h: &ExtendedHandshake<ByteBuf>) -> anyhow::Result<()> {
         Ok(())
     }
-
-    fn on_uploaded_bytes(&self, _bytes: u32) {}
-
-    fn read_chunk(&self, _chunk: &ChunkInfo, _buf: &mut [u8]) -> anyhow::Result<()> {
-        anyhow::bail!("the peer is not supposed to be requesting chunks")
-    }
-
-    fn on_extended_handshake(
-        &self,
-        extended_handshake: &ExtendedHandshake<ByteBuf>,
-    ) -> anyhow::Result<()> {
-        let metadata_size = match extended_handshake.metadata_size {
-            Some(metadata_size) => metadata_size,
-            None => anyhow::bail!("peer does not have metadata_size"),
-        };
-
-        if extended_handshake.m.ut_metadata.is_none() {
-            anyhow::bail!("peer does not support ut_metadata");
-        }
-
-        self.writer_tx
-            .send(WriterRequest::Message(Message::Unchoke))?;
-        self.writer_tx
-            .send(WriterRequest::Message(Message::Interested))?;
-
-        let inner = HandlerLocked::new(metadata_size)?;
-        let total_pieces = inner.total_pieces;
-
-        self.locked.write().replace(inner);
-
-        for i in 0..total_pieces {
-            self.writer_tx
-                .send(WriterRequest::Message(Message::Extended(
-                    ExtendedMessage::UtMetadata(UtMetadata::Request(i.try_into()?)),
-                )))?;
-        }
+    async fn on_received_message(&self, _msg: Message<'_>) -> anyhow::Result<()> {
         Ok(())
     }
-
     fn should_transmit_have(&self, _id: librqbit_core::lengths::ValidPieceIndex) -> bool {
         false
     }
-
-    fn client_name_and_version(&self) -> &str {
-        &self.client_name_and_version
+    fn on_uploaded_bytes(&self, _bytes: u32) {}
+    fn read_chunk(&self, _chunk: &ChunkInfo, _buf: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::bail!("the peer is not supposed to be requesting chunks")
     }
 }

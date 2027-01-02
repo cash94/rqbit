@@ -331,6 +331,7 @@ mod tests {
                 tx,
                 &peers,
                 ConnectionKind::Tcp,
+                false,
             ),
         );
         // Named by a tracker before it dialled us from the same port.

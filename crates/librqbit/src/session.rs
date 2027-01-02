@@ -18,7 +18,7 @@ use crate::{
     bitv_factory::{BitVFactory, NonPersistentBitVFactory},
     create_torrent,
     create_torrent_file::CreateTorrentResult,
-    dht_utils::{IncomingPeers, ReadMetainfoResult, read_metainfo_from_peer_receiver},
+    dht_utils::{MetadataPeers, ReadMetainfoResult, read_metainfo_from_peer_receiver},
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig},
     listen::{Accept, ListenerOptions},
@@ -195,6 +195,15 @@ async fn torrent_from_url(
     torrent_from_bytes(b).context("error decoding torrent")
 }
 
+#[cfg(not(feature = "only-files-regex"))]
+fn compute_only_files_regex(
+    _torrent: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+    _filename_re: &str,
+) -> anyhow::Result<Vec<usize>> {
+    bail!("built without the only-files-regex feature")
+}
+
+#[cfg(feature = "only-files-regex")]
 fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
     torrent: &ValidatedTorrentMetaV1Info<ByteBuf>,
     filename_re: &str,
@@ -347,6 +356,11 @@ pub struct AddTorrentOptions {
 
     /// Max concurrent connected peers.
     pub peer_limit: Option<usize>,
+
+    /// The connected-peer cap to start with: see `ManagedTorrent::set_live_limit`. The
+    /// peers that were asked for the metadata of a magnet join before that can be called.
+    #[serde(skip)]
+    pub live_limit: Option<usize>,
 
     /// This is used to restore the session from serialized state.
     pub preferred_id: Option<usize>,
@@ -618,6 +632,10 @@ pub(crate) struct CheckedIncomingConnection {
     /// Our handshake went out already: the peer gave us the metadata of a magnet over
     /// this connection.
     pub greeted: bool,
+    /// We dialled it, for the metadata of a magnet, so `addr` is where the peer listens.
+    pub dialled: bool,
+    /// How long our dial took to get its handshake. Nothing for a peer that dialled us.
+    pub answered_in: Duration,
 }
 
 /// Keeps a magnet's place in [`Session::pending_magnets`].
@@ -1173,6 +1191,8 @@ impl Session {
             handshake: h,
             read_buf,
             greeted: false,
+            dialled: false,
+            answered_in: Duration::ZERO,
         };
         let Some((id, torrent)) = torrent else {
             // A magnet still looking for its metadata: this peer may have it.
@@ -1517,34 +1537,23 @@ impl Session {
                         info_hash,
                         tx,
                     };
-                    let mut incoming_peers = IncomingPeers::new(
+                    let mut peers = MetadataPeers::new(
                         Some(rx),
                         self.peer_id,
                         info_hash,
                         self.announce_port,
                         self.client_name_and_version.clone(),
+                        Some(self.merge_peer_opts(opts.peer_opts)),
+                        self.connector.clone(),
                     );
-                    let resolved_magnet = self
-                        .resolve_magnet(
-                            info_hash,
-                            peer_rx,
-                            &trackers,
-                            opts.peer_opts,
-                            &mut incoming_peers,
-                        )
-                        .await?;
-                    incoming = Some((incoming_peers, pending));
+                    let resolved_magnet =
+                        self.resolve_magnet(peer_rx, &trackers, &mut peers).await?;
+                    incoming = Some((peers, pending));
 
-                    // Add back seen_peers into the peer stream, as we consumed some peers
-                    // while resolving the magnet.
-                    seen_peers = resolved_magnet.seen_peers.clone();
-                    let peer_rx = Some(
-                        merge_streams(
-                            resolved_magnet.peer_rx,
-                            futures::stream::iter(resolved_magnet.seen_peers),
-                        )
-                        .boxed(),
-                    );
+                    // They go to the torrent from `hand_over`, those that are connected
+                    // with their connections.
+                    seen_peers = resolved_magnet.seen_peers;
+                    let peer_rx = Some(resolved_magnet.peer_rx);
                     (resolved_magnet.metadata, peer_rx)
                 }
             }
@@ -1658,7 +1667,7 @@ impl Session {
                         .or(self.peer_limit)
                         .unwrap_or(crate::torrent_state::DEFAULT_PEER_LIMIT),
                 ),
-                live_limit: AtomicUsize::new(usize::MAX),
+                live_limit: AtomicUsize::new(opts.live_limit.unwrap_or(usize::MAX)),
                 deadline_pieces: AtomicUsize::new(crate::piece_tracker::DEFAULT_DEADLINE_PIECES),
                 split_pieces: AtomicUsize::new(0),
                 starving_peer_floor: AtomicUsize::new(
@@ -2020,24 +2029,11 @@ impl Session {
 
     async fn resolve_magnet(
         self: &Arc<Self>,
-        info_hash: Id20,
         peer_rx: PeerStream,
         trackers: &[url::Url],
-        peer_opts: Option<PeerConnectionOptions>,
-        incoming: &mut IncomingPeers,
+        peers: &mut MetadataPeers,
     ) -> anyhow::Result<ResolveMagnetResult> {
-        match read_metainfo_from_peer_receiver(
-            self.peer_id,
-            info_hash,
-            Default::default(),
-            peer_rx,
-            Some(self.merge_peer_opts(peer_opts)),
-            self.connector.clone(),
-            self.client_name_and_version.clone(),
-            incoming,
-        )
-        .await
-        {
+        match read_metainfo_from_peer_receiver(peer_rx, peers).await {
             ReadMetainfoResult::Found {
                 info,
                 info_bytes,

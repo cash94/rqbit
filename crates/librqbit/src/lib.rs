@@ -90,6 +90,8 @@ pub use error::{Error, Result};
 /// depends on, and follows this crate's `rust-tls` / `default-tls` features
 /// because they are forwarded there.
 pub use librqbit_upnp::http_client_builder;
+#[cfg(all(feature = "rust-tls", not(feature = "default-tls")))]
+pub use librqbit_upnp::install_crypto_provider;
 pub use librqbit_upnp::{PortForwardingGateway, PortForwardingState, PortMappingState};
 
 pub use api::Api;

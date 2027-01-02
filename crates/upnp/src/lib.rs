@@ -26,6 +26,8 @@ use url::Url;
 pub mod http_client;
 
 pub use http_client::http_client_builder;
+#[cfg(all(feature = "rust-tls", not(feature = "default-tls")))]
+pub use http_client::install_crypto_provider;
 
 const SERVICE_TYPE_WAN_IP_CONNECTION: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 /// What routers with a PPPoE WAN, such as most DSL ones, offer instead of

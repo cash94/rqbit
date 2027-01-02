@@ -158,4 +158,7 @@ walkdir = "2"
 # Mozilla's root program in DER form. See librqbit's http_client module for why
 # rqbit's HTTPS trusts these and not the platform store.
 webpki-root-certs = "1"
+rustls = { version = "0.23", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 windows = "0.62"

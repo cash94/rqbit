@@ -28,6 +28,7 @@ pub trait ISha256 {
 assert_cfg::exactly_one! {
     feature = "sha1-crypto-hash",
     feature = "sha1-ring",
+    feature = "sha1-rust",
 }
 
 #[cfg(feature = "sha1-crypto-hash")]
@@ -139,6 +140,52 @@ mod ring_impl {
         }
     }
 }
+
+#[cfg(feature = "sha1-rust")]
+mod rust_impl {
+    use super::{ISha1, ISha256};
+    use sha1::Digest;
+
+    #[derive(Default)]
+    pub struct Sha1Rust(sha1::Sha1);
+
+    impl ISha1 for Sha1Rust {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn update(&mut self, buf: &[u8]) {
+            self.0.update(buf);
+        }
+
+        fn finish(self) -> [u8; 20] {
+            self.0.finalize().into()
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Sha256Rust(sha2::Sha256);
+
+    impl ISha256 for Sha256Rust {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn update(&mut self, buf: &[u8]) {
+            self.0.update(buf);
+        }
+
+        fn finish(self) -> [u8; 32] {
+            self.0.finalize().into()
+        }
+    }
+}
+
+#[cfg(feature = "sha1-rust")]
+pub type Sha1 = rust_impl::Sha1Rust;
+
+#[cfg(feature = "sha1-rust")]
+pub type Sha256 = rust_impl::Sha256Rust;
 
 #[cfg(feature = "sha1-crypto-hash")]
 pub type Sha1 = crypto_hash_impl::Sha1CryptoHash;

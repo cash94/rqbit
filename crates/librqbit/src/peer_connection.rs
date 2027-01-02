@@ -127,6 +127,8 @@ const HANDSHAKE_SILENCE: Duration = Duration::from_secs(2);
 
 /// Block requests are 17 bytes each; this many still fit in one packet.
 const MAX_REQUESTS_PER_WRITE: usize = 64;
+/// How many messages of a peer are handled in a row at most.
+const YIELD_EVERY: u32 = 8;
 
 type Socket = (ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite);
 
@@ -495,6 +497,29 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         .await
     }
 
+    /// Connect and swap handshakes, and leave the rest to whoever gets the connection.
+    pub async fn dial_for_metadata(&self) -> Result<CheckedIncomingConnection> {
+        let started = Instant::now();
+        let (kind, reader, writer, read_buf, handshake, _) = self.greet().await?;
+        if handshake.info_hash != self.info_hash {
+            return Err(Error::WrongInfoHash);
+        }
+        if handshake.peer_id == self.peer_id {
+            return Err(Error::ConnectingToOurselves);
+        }
+        Ok(CheckedIncomingConnection {
+            kind,
+            addr: self.addr,
+            reader,
+            writer,
+            read_buf,
+            handshake,
+            greeted: true,
+            dialled: true,
+            answered_in: started.elapsed(),
+        })
+    }
+
     async fn manage_peer(&self, args: ManagePeerArgs) -> Result<()> {
         let ManagePeerArgs {
             handshake_supports_extended,
@@ -747,6 +772,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         };
 
         let reader = async move {
+            let mut messages = 0u32;
             loop {
                 let message = read_buf
                     .read_message_patient(
@@ -758,7 +784,13 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     .await?;
                 trace!("received: {:?}", &message);
 
-                tokio::task::yield_now().await;
+                // Let others run now and then. Not at every message: a wait for the next one
+                // comes after most of them anyway, and a yield costs a turn of the scheduler
+                // and a poll of every socket.
+                messages = messages.wrapping_add(1);
+                if messages.is_multiple_of(YIELD_EVERY) {
+                    tokio::task::yield_now().await;
+                }
 
                 if let Message::Extended(ExtendedMessage::Handshake(h)) = &message {
                     *extended_handshake_ref.write() = Some(h.peer_extended_messages());

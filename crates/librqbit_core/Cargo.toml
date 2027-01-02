@@ -13,6 +13,7 @@ readme = "README.md"
 default = ["sha1-crypto-hash"]
 sha1-crypto-hash = ["sha1w/sha1-crypto-hash"]
 sha1-ring = ["sha1w/sha1-ring"]
+sha1-rust = ["sha1w/sha1-rust"]
 
 [dependencies]
 tracing.workspace = true

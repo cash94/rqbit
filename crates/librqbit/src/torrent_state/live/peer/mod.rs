@@ -44,6 +44,8 @@ pub(crate) struct Peer {
     /// Peers that named this one in PEX as reachable through a NAT (BEP 55): one of them
     /// can introduce us if a dial fails. The latest last, at most [`MAX_RELAYS`].
     pub(crate) relays: Vec<SocketAddr>,
+    /// When it was hung up on to make room for another: see `TorrentStateLive::trade_slowest`.
+    pub(crate) traded_at: Option<std::time::Instant>,
 }
 
 const MAX_RELAYS: usize = 4;
@@ -55,8 +57,9 @@ impl Peer {
         tx: PeerTx,
         counters: &PeerStates,
         connection_kind: ConnectionKind,
+        dialled: bool,
     ) -> Self {
-        let state = PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind));
+        let state = PeerState::Live(LivePeerState::new(peer_id, tx, !dialled, connection_kind));
         for counter in [&counters.session_stats, &counters.stats] {
             counter.inc(&state);
         }
@@ -64,9 +67,10 @@ impl Peer {
             addr,
             state,
             stats: Default::default(),
-            outgoing_address: None,
+            outgoing_address: dialled.then_some(addr),
             dial_cancel: None,
             relays: Vec::new(),
+            traded_at: None,
         }
     }
 
@@ -83,6 +87,7 @@ impl Peer {
             outgoing_address: Some(addr),
             dial_cancel: None,
             relays: Vec::new(),
+            traded_at: None,
         }
     }
 
@@ -94,6 +99,7 @@ impl Peer {
             state: Default::default(),
             dial_cancel: None,
             relays: Vec::new(),
+            traded_at: None,
         }
     }
 
@@ -109,6 +115,13 @@ impl Peer {
         &mut self,
         counters: &PeerStates,
     ) -> Option<SocketAddr> {
+        // Hung up on for being slow: not back before those nobody has tried, unless there is
+        // hardly anyone left.
+        if self.traded_at.is_some_and(|at| at.elapsed() < TRADED_FOR)
+            && counters.stats.live.load(Ordering::Relaxed) > 4
+        {
+            return None;
+        }
         if let PeerState::NotNeeded = self.get_state() {
             match self.outgoing_address {
                 None => None,
@@ -310,11 +323,18 @@ impl Peer {
     }
 }
 
+/// A peer is asked for more once this part of its window is free.
+pub(crate) const REFILL_PART: usize = 4;
+
+/// How long a peer traded for another stays away.
+const TRADED_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// How many requests to keep out with a peer, from how long they take.
 ///
-/// The queue is kept at about half a second of what the peer delivers: enough
-/// for it never to run dry, and no more, because everything queued is what a
-/// seek waits behind and what a faster peer fetches over again. A fixed 128
+/// The queue is kept at about a tenth of a second of what the peer delivers:
+/// enough for it never to run dry, and no more, because everything queued is
+/// what a seek waits behind and what a faster peer fetches over again. At half
+/// a second the same peers were no faster, and a seek took twice as long. A fixed 128
 /// requests are 2 MiB, seven seconds of a 300 KB/s peer and not enough of a
 /// 50 MB/s one.
 ///
@@ -331,14 +351,28 @@ pub(crate) struct RequestPacer {
     chunk_time: Option<std::time::Duration>,
     /// The last arrival, if requests were still out after it.
     busy_since: Option<std::time::Instant>,
+    /// How much later than [`Self::time_for`] had it the chunks came lately: the worst of
+    /// them, forgotten by a sixteenth with every chunk. A peer that sends a burst and then
+    /// holds back, or does other things first, looks quick by its round trip and its chunks
+    /// alone, and the chunk a reader waited for was with such a peer.
+    late: std::time::Duration,
+}
+
+/// A request out with a peer.
+#[derive(Debug, Clone, Copy)]
+struct Sent {
+    at: std::time::Instant,
+    /// How long it was going to take: [`RequestPacer::time_for`], without what the peer is
+    /// known to be late by.
+    expected: Option<std::time::Duration>,
 }
 
 impl RequestPacer {
     const INITIAL: usize = 16;
     const MIN: usize = 4;
     const MAX: usize = 2048;
-    const GROW: std::time::Duration = std::time::Duration::from_millis(400);
-    const SHRINK: std::time::Duration = std::time::Duration::from_millis(700);
+    const GROW: std::time::Duration = std::time::Duration::from_millis(80);
+    const SHRINK: std::time::Duration = std::time::Duration::from_millis(160);
 
     fn new() -> Self {
         Self {
@@ -346,13 +380,39 @@ impl RequestPacer {
             round_trip: None,
             chunk_time: None,
             busy_since: None,
+            late: std::time::Duration::ZERO,
         }
     }
 
     /// How long a peer asked now takes to deliver `chunks` of them: the round trip, and
-    /// then one after another.
+    /// then one after another, and what it is usually late by.
     fn time_for(&self, chunks: u32) -> Option<std::time::Duration> {
+        Some(self.on_time(chunks)? + self.late)
+    }
+
+    fn on_time(&self, chunks: u32) -> Option<std::time::Duration> {
         Some(self.round_trip? + self.chunk_time? * chunks)
+    }
+
+    /// `sent` has arrived.
+    fn note_late(&mut self, now: std::time::Instant, sent: Sent) {
+        if let Some(late) = Self::late_by(now, sent) {
+            self.late = late.max((self.late * 15 + late) / 16);
+        }
+    }
+
+    /// `sent` is taken back: it is late by this much at least.
+    fn note_never_came(&mut self, now: std::time::Instant, sent: Sent) {
+        if let Some(late) = Self::late_by(now, sent) {
+            self.late = self.late.max(late);
+        }
+    }
+
+    fn late_by(now: std::time::Instant, sent: Sent) -> Option<std::time::Duration> {
+        Some(
+            now.saturating_duration_since(sent.at)
+                .saturating_sub(sent.expected?),
+        )
     }
 
     /// A chunk took `latency` to arrive while `inflight` requests were out, itself included.
@@ -379,8 +439,10 @@ impl RequestPacer {
         self.round_trip = Some(round_trip);
         let queueing = latency.saturating_sub(round_trip);
         if queueing < Self::GROW {
-            // Only a window that was in the way.
-            if inflight + 1 >= self.window {
+            // Only a window that was in the way. It is filled up a quarter at a time, so most
+            // chunks find it up to that much short of full: counting only the first few after
+            // each filling had a fast peer take minutes to get the window it needs.
+            if inflight + 1 + self.window / REFILL_PART >= self.window {
                 self.window = (self.window + 1).min(Self::MAX);
             }
         } else if queueing > Self::SHRINK {
@@ -412,7 +474,10 @@ pub(crate) struct LivePeerState {
     // When the peer sends us data this is used to track if we asked for it.
     // Each request remembers when it was sent, so that its arrival can be
     // priced (`last_latency`).
-    inflight_requests: HashMap<InflightRequest, std::time::Instant>,
+    inflight_requests: HashMap<InflightRequest, Sent>,
+
+    /// When it joined.
+    pub since: std::time::Instant,
 
     /// How long the most recently arrived chunk took, from the request
     /// going out to the bytes landing. The peer's side of the one
@@ -451,6 +516,7 @@ impl LivePeerState {
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),
+            since: std::time::Instant::now(),
             last_latency: None,
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),
@@ -482,20 +548,29 @@ impl LivePeerState {
         self.pacer.time_for(chunks)
     }
 
+    /// [`Self::time_for`] a chunk asked for after everything that is asked for already.
+    pub fn time_for_one_more(&self) -> Option<std::time::Duration> {
+        self.time_for(u32::try_from(self.inflight_requests.len() + 1).unwrap_or(u32::MAX))
+    }
+
     pub fn chunk_time(&self) -> Option<std::time::Duration> {
         self.pacer.chunk_time
     }
 
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
-        self.inflight_requests
-            .insert(chunk, std::time::Instant::now())
-            .is_none()
+        let ahead = u32::try_from(self.inflight_requests.len() + 1).unwrap_or(u32::MAX);
+        let sent = Sent {
+            at: std::time::Instant::now(),
+            expected: self.pacer.on_time(ahead),
+        };
+        self.inflight_requests.insert(chunk, sent).is_none()
     }
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
-        if let Some(sent_at) = self.inflight_requests.remove(chunk) {
+        if let Some(sent) = self.inflight_requests.remove(chunk) {
             let now = std::time::Instant::now();
-            let latency = now.saturating_duration_since(sent_at);
+            let latency = now.saturating_duration_since(sent.at);
+            self.pacer.note_late(now, sent);
             self.last_latency = Some(latency);
             self.pacer
                 .on_chunk(now, latency, self.inflight_requests.len() + 1);
@@ -542,8 +617,11 @@ impl LivePeerState {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
         let before = self.inflight_requests.len();
-        self.inflight_requests.retain(|req, _| {
+        let now = std::time::Instant::now();
+        let pacer = &mut self.pacer;
+        self.inflight_requests.retain(|req, sent| {
             if cancel(req) {
+                pacer.note_never_came(now, *sent);
                 let _ = tx.send(WriterRequest::Message(Message::Cancel(Request {
                     index: req.piece_index.get(),
                     begin: req.offset,
@@ -604,8 +682,34 @@ pub(crate) enum RemoveInflightRequestResult {
 
 #[cfg(test)]
 mod pacer_tests {
-    use super::RequestPacer;
+    use super::{RequestPacer, Sent};
     use std::time::{Duration, Instant};
+
+    /// A chunk that comes, or is taken back, later than the peer's speed had it makes the
+    /// peer a late one, until enough of them have come on time.
+    #[test]
+    fn a_peer_is_expected_as_late_as_it_was() {
+        let (mut pacer, mut now) = (RequestPacer::new(), Instant::now());
+        settle(&mut pacer, &mut now, 1, 20);
+        let on_time = pacer.on_time(1).unwrap();
+        assert_eq!(pacer.time_for(1), Some(on_time));
+        let sent = Sent {
+            at: now,
+            expected: Some(on_time),
+        };
+        let late = Duration::from_millis(400);
+        pacer.note_never_came(now + on_time + late, sent);
+        assert_eq!(pacer.time_for(1), Some(on_time + late));
+        // Taken back before it was due: says nothing.
+        pacer.note_never_came(now + on_time / 2, sent);
+        assert_eq!(pacer.time_for(1), Some(on_time + late));
+        for _ in 0..100 {
+            pacer.note_late(now + on_time, sent);
+        }
+        assert!(pacer.time_for(1).unwrap() < on_time + Duration::from_millis(5));
+        pacer.note_late(now + on_time + late, sent);
+        assert!(pacer.time_for(1).unwrap() >= on_time + late);
+    }
 
     /// A peer that sends a chunk every `chunk_ms`, `round_trip_ms` away, with the window
     /// always full. Returns the window it settles on.
@@ -622,12 +726,13 @@ mod pacer_tests {
         }
     }
 
-    /// The window is what a peer delivers in about half a second, be it fast or slow.
+    /// The window is what a peer delivers in a round trip and about a tenth of a second,
+    /// be it fast or slow.
     #[test]
     fn the_window_follows_the_speed_of_the_peer() {
         let (mut pacer, mut now) = (RequestPacer::new(), Instant::now());
         settle(&mut pacer, &mut now, 2, 40);
-        assert!((150..400).contains(&pacer.window), "{}", pacer.window);
+        assert!((40..120).contains(&pacer.window), "{}", pacer.window);
         // 20 times slower: what is asked of it must not take it ten seconds.
         settle(&mut pacer, &mut now, 40, 40);
         assert!((4..40).contains(&pacer.window), "{}", pacer.window);

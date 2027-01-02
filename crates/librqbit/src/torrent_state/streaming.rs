@@ -30,7 +30,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -151,6 +151,9 @@ impl StreamState {
 /// behind it must not be let go meanwhile, and this is how far past the position that is.
 const MAX_READ: u64 = 1024 * 1024;
 
+/// How soon a read still parked on the same piece calls for peers once more.
+const CALL_FOR_PEERS_AGAIN: Duration = Duration::from_millis(250);
+
 /// See [`TorrentStreams::held_ranges`].
 #[derive(Default)]
 pub(crate) struct HeldRanges {
@@ -265,6 +268,14 @@ impl TorrentStreams {
             })
             .collect();
         in_chunks.then_some(ranges)
+    }
+
+    /// Changes when a lookahead ends somewhere else than before: when there is more to ask
+    /// for, or less.
+    pub(crate) fn lookahead_ends(&self) -> u64 {
+        self.streams
+            .iter()
+            .fold(0, |sum, s| sum.wrapping_add(s.wanted_bytes(0).end))
     }
 
     /// What must not be taken from under the streams: every lookahead, and what a read
@@ -393,6 +404,9 @@ pub struct FileStream {
     file_len: u64,
     file_torrent_abs_offset: u64,
 
+    /// For which piece a parked read last called for peers, and when.
+    called_for: Option<(ValidPieceIndex, Instant)>,
+
     _blocking_permit: OwnedSemaphorePermit,
 }
 
@@ -495,8 +509,19 @@ impl FileStream {
             // read that has to wait brings the first back and wakes the second. Only a
             // read about to park gets this far, and for a finished file it does nothing;
             // otherwise each idle requester wakes, looks once, and sleeps again.
-            self.torrent
-                .maybe_reconnect_needed_peers_for_file(self.file_id);
+            //
+            // Once for a piece, and again if it goes on: a responsive read parks on one
+            // chunk after another, and every call walks the peer table and has every idle
+            // requester look through the lookahead.
+            let now = Instant::now();
+            let called = self.called_for.is_some_and(|(piece, at)| {
+                piece == current.id && now.duration_since(at) < CALL_FOR_PEERS_AGAIN
+            });
+            if !called {
+                self.called_for = Some((current.id, now));
+                self.torrent
+                    .maybe_reconnect_needed_peers_for_file(self.file_id);
+            }
             return Poll::Pending;
         }
 
@@ -687,6 +712,7 @@ impl ManagedTorrent {
             position: 0,
             responsive: options.responsive,
             in_memory,
+            called_for: None,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,

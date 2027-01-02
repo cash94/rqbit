@@ -278,14 +278,27 @@ impl<G> DerefMut for StateGuard<G> {
 }
 
 /// What the connected peers can do together, measured ten times a second from what each
-/// of them has shown: see [`TorrentStateLive::chunks_to_skip`].
+/// of them has shown: see [`TorrentStateLive::place_in_swarm`].
 #[derive(Default)]
 struct SwarmPace {
     /// Chunks a second, all peers at once.
     chunks_per_second: AtomicU64,
-    /// How long the fastest of them takes over a claim, microseconds.
-    best_claim_us: AtomicU64,
+    /// The peers that is the speed of: how long each takes over a chunk with nothing else
+    /// asked of it, and over every one after it, seconds.
+    peers: RwLock<Vec<(f64, f64)>>,
+    /// When to look for a peer to trade next, and how many were:
+    /// see [`TorrentStateLive::trade_slowest`].
+    trade: Mutex<(Option<Instant>, u32)>,
 }
+
+/// How often a slow peer is traded for one nobody has tried. Twice as rarely after every
+/// [`TRADES_AT_A_RATE`] of them: a swarm that has been looked through is not churned.
+const TRADE_EVERY: Duration = Duration::from_millis(500);
+const TRADES_AT_A_RATE: u32 = 16;
+/// How long a peer has to show its speed.
+const TRADE_AFTER: Duration = Duration::from_secs(3);
+/// How many times slower than the average a peer is traded.
+const TRADE_SLOWER: f64 = 4.0;
 
 pub struct TorrentStateLive {
     peers: PeerStates,
@@ -498,6 +511,7 @@ impl TorrentStateLive {
                             .add_snapshot(stats.uploaded_bytes, None, now);
                         if state.shared.options.peer_paced_requests {
                             state.measure_swarm();
+                            state.trade_slowest(now);
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
@@ -545,6 +559,12 @@ impl TorrentStateLive {
     ) -> anyhow::Result<AddIncomingPeerResult> {
         use dashmap::mapref::entry::Entry;
         let (tx, rx) = unbounded_channel();
+        let dialled = checked_peer.dialled;
+        // Held until the peer is counted: see `try_set_peer_live`.
+        let _gate = dialled.then(|| self.live_gate.lock());
+        if dialled && self.live_full() {
+            return Ok(AddIncomingPeerResult::ConcurrencyLimitReached);
+        }
         let Some(permit) = PeerPermit::try_acquire(self) else {
             debug!("limit of live peers reached, dropping incoming peer");
             self.peers.with_peer(checked_peer.addr, |p| {
@@ -555,16 +575,20 @@ impl TorrentStateLive {
 
         // Both of us dialled at once, as BEP 55 has it: the two ends must keep the same
         // connection, so the one with the lower port keeps its own dial (libtorrent's rule).
-        let over_our_dial = checked_peer.kind == ConnectionKind::Utp
-            && self.shared.connector.utp_port().is_some_and(|ours| {
-                match ours.cmp(&checked_peer.addr.port()) {
-                    std::cmp::Ordering::Less => false,
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => {
-                        checked_peer.handshake.peer_id.0 > self.shared.peer_id.0
+        //
+        // And a connection made for the metadata is there already, while a dial the torrent has
+        // begun since to the same peer may yet find every place taken.
+        let over_our_dial = dialled
+            || checked_peer.kind == ConnectionKind::Utp
+                && self.shared.connector.utp_port().is_some_and(|ours| {
+                    match ours.cmp(&checked_peer.addr.port()) {
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => {
+                            checked_peer.handshake.peer_id.0 > self.shared.peer_id.0
+                        }
                     }
-                }
-            });
+                });
 
         let counters = match self.peers.states.entry(checked_peer.addr) {
             Entry::Occupied(mut occ) => {
@@ -597,13 +621,23 @@ impl TorrentStateLive {
                     tx.clone(),
                     &self.peers,
                     checked_peer.kind,
+                    dialled,
                 );
                 let counters = peer.stats.counters.clone();
                 vac.insert(peer);
                 counters
             }
         };
-        atomic_inc(&counters.incoming_connections);
+        if dialled {
+            counters
+                .outgoing_connection_attempts
+                .fetch_add(1, Ordering::Relaxed);
+            counters
+                .outgoing_connections
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            atomic_inc(&counters.incoming_connections);
+        }
 
         self.spawn(
             debug_span!(
@@ -731,9 +765,10 @@ impl TorrentStateLive {
         rx: PeerRx,
         permit: PeerPermit,
     ) -> crate::Result<()> {
+        let dialled = checked_peer.dialled;
         let handler = self.new_peer_handler(
             checked_peer.addr,
-            true,
+            !dialled,
             tx,
             counters,
             self.cancellation_token.child_token(),
@@ -762,7 +797,9 @@ impl TorrentStateLive {
                 handler.on_peer_died(Some(e))?;
             }
         };
-        self.peers.forget_gone_incoming(addr);
+        if !dialled {
+            self.peers.forget_gone_incoming(addr);
+        }
         drop(permit);
         Ok(())
     }
@@ -1051,7 +1088,11 @@ impl TorrentStateLive {
             return true;
         }
         let _gate = self.live_gate.lock();
-        if self.live_full() {
+        // One that came in, or was made for the metadata, is counted already, and is not in
+        // its own way: the one that took the last place used to be hung up on.
+        let counted = self.peers.with_live(handle, |_| ()).is_some();
+        let live = self.peers.stats.live.load(Ordering::Relaxed) as usize;
+        if live - usize::from(counted && live > 0) >= self.shared.live_limit() {
             self.peers.with_peer_mut(handle, "live_limit", |p| {
                 if matches!(p.get_state(), PeerState::Connecting(_)) {
                     p.set_not_needed(&self.peers);
@@ -1657,43 +1698,138 @@ impl TorrentStateLive {
     }
 
     fn measure_swarm(&self) {
-        let mut chunks_per_second = 0f64;
-        let mut best = u64::MAX;
+        let mut peers = Vec::with_capacity(self.swarm_pace.peers.read().len());
         for peer in self.peers.states.iter() {
             let Some(live) = peer.value().get_live() else {
                 continue;
             };
-            let (Some(chunk), Some(claim)) = (
-                live.chunk_time(),
-                live.time_for(piece_tracker::CLAIM_CHUNKS),
-            ) else {
+            let (Some(chunk), Some(first)) = (live.chunk_time(), live.time_for(1)) else {
                 continue;
             };
-            chunks_per_second += 1.0 / chunk.as_secs_f64().max(1e-5);
-            best = best.min(u64::try_from(claim.as_micros()).unwrap_or(u64::MAX));
+            peers.push((first.as_secs_f64(), chunk.as_secs_f64().max(1e-5)));
         }
+        let chunks_per_second: f64 = peers.iter().map(|(_, chunk)| 1.0 / chunk).sum();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         self.swarm_pace
             .chunks_per_second
             .store(chunks_per_second as u64, Ordering::Relaxed);
-        self.swarm_pace
-            .best_claim_us
-            .store(if best == u64::MAX { 0 } else { best }, Ordering::Relaxed);
+        *self.swarm_pace.peers.write() = peers;
     }
 
-    /// [`AskHints::skip_chunks`] for a peer: what the whole swarm delivers in the time
-    /// this one takes over a claim beyond what the fastest one takes. A peer that has not
-    /// shown its speed is taken for one a little behind.
-    fn chunks_to_skip(&self, peer: &peer::LivePeerState) -> u32 {
-        let speed = self.swarm_pace.chunks_per_second.load(Ordering::Relaxed);
-        let best = self.swarm_pace.best_claim_us.load(Ordering::Relaxed);
-        let late_us = match peer.time_for(piece_tracker::CLAIM_CHUNKS) {
-            Some(mine) => u64::try_from(mine.as_micros())
-                .unwrap_or(u64::MAX)
-                .saturating_sub(best),
-            None => 300_000,
+    /// With the connected-peer cap full, hang up on a peer much slower than the rest to have
+    /// room for one not tried yet.
+    ///
+    /// Of the hundreds in a popular swarm a handful bring ten times what the others do, and
+    /// which of them were among the first to answer is luck. A place once taken was taken for
+    /// good, and so was the speed of the whole film. Only while every peer has all the
+    /// requests it can take: with the buffer full the swarm is fast enough as it is.
+    fn trade_slowest(&self, now: Instant) {
+        if self.shared.live_limit() == usize::MAX || !self.live_full() {
+            return;
+        }
+        if self.peers.stats.queued.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut trade = self.swarm_pace.trade.lock();
+        if trade.0.is_some_and(|at| now < at) {
+            return;
+        }
+        let (mut asked, mut window, mut speeds, mut seeders) = (0, 0, 0f64, 0);
+        let mut slowest: Option<(f64, SocketAddr)> = None;
+        let mut count = 0u32;
+        for peer in self.peers.states.iter() {
+            let Some(live) = peer.value().get_live() else {
+                continue;
+            };
+            let speed = live
+                .chunk_time()
+                .map_or(0., |t| 1. / t.as_secs_f64().max(1e-5));
+            asked += live.requested_inflight_count();
+            window += live.paced_window();
+            seeders += usize::from(live.seeder);
+            speeds += speed;
+            count += 1;
+            // One that downloads from us, or dialled us, is not ours to find again.
+            if now.saturating_duration_since(live.since) >= TRADE_AFTER
+                && peer.value().outgoing_address.is_some()
+                && slowest.is_none_or(|(least, _)| speed < least)
+            {
+                slowest = Some((speed, peer.value().addr));
+            }
+        }
+        let Some((speed, addr)) = slowest else {
+            return;
         };
-        u32::try_from(speed.saturating_mul(late_us) / 1_000_000).unwrap_or(u32::MAX)
+        // Few seeders: a slow peer may be the only one with a piece.
+        if asked * 2 < window
+            || seeders < 4
+            || speed * TRADE_SLOWER > speeds / f64::from(count.max(1))
+        {
+            return;
+        }
+        trade.1 += 1;
+        trade.0 =
+            Some(now + TRADE_EVERY * 2u32.saturating_pow((trade.1 / TRADES_AT_A_RATE).min(8)));
+        drop(trade);
+        debug!(%addr, speed, "trading a slow peer for another");
+        self.peers.with_peer_mut(addr, "trade_slowest", |peer| {
+            if peer.get_live().is_none() {
+                return;
+            }
+            peer.traded_at = Some(now);
+            if let PeerState::Live(live) = peer.set_not_needed(&self.peers) {
+                let _ = live.tx.send(WriterRequest::Disconnect(Ok(())));
+            }
+        });
+    }
+
+    /// Where in the lookahead a peer's next share belongs, and how long it may be there:
+    /// [`AskHints::sooner`], [`AskHints::swarm_speed`] and [`AskHints::equal_peers`].
+    ///
+    /// It starts on the share once it has sent what it is already asked for. What the
+    /// others bring by then, each starting now, belongs to them. Each by its own speed: one
+    /// peer far ahead of the rest brings a few chunks, and with the whole swarm taken to be
+    /// as far ahead everybody left it the start of the lookahead, for peers with a full
+    /// queue to fetch half a second later.
+    ///
+    /// A peer that has not shown its speed is taken for an average one, a little behind;
+    /// with nobody measured, all are taken for equal.
+    fn place_in_swarm(&self, peer: &peer::LivePeerState) -> (u32, f64, u32, Duration) {
+        #[allow(clippy::cast_precision_loss)]
+        let inflight = peer.requested_inflight_count() as f64;
+        let peers = self.swarm_pace.peers.read();
+        let (sooner, speed, chunk) = if peers.is_empty() {
+            // No telling how long a chunk takes; a guess will do, as all have the same.
+            const CHUNK: f64 = 0.02;
+            let peers = f64::from(self.peers.stats.live.load(Ordering::Relaxed).max(1));
+            (inflight * peers, peers / CHUNK, CHUNK)
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let speed = (self.swarm_pace.chunks_per_second.load(Ordering::Relaxed) as f64).max(1.0);
+            let (first, chunk) = match (peer.time_for(1), peer.chunk_time()) {
+                (Some(first), Some(chunk)) => (first.as_secs_f64(), chunk.as_secs_f64()),
+                _ => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let chunk = peers.len() as f64 / speed;
+                    let first = peers.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+                    (first + 0.1, chunk)
+                }
+            };
+            let at = first + chunk * inflight;
+            let sooner = peers
+                .iter()
+                .map(|(first, chunk)| ((at - first) / chunk).floor().max(0.0))
+                .sum();
+            (sooner, speed, chunk)
+        };
+        // Saturating, as casts from floats are.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        (
+            sooner as u32,
+            speed,
+            (speed * chunk).ceil() as u32,
+            Duration::from_secs_f64(chunk.min(60.)),
+        )
     }
 
     /// See [`crate::ManagedTorrent::release_unwanted`].
@@ -2501,6 +2637,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                         })?;
                 }
             }
+            // Asked for before another peer sent it all.
+            Message::Extended(ExtendedMessage::UtMetadata(
+                UtMetadata::Data(_) | UtMetadata::Reject(_),
+            )) => {}
             Message::Extended(ExtendedMessage::UtPex(pex)) => {
                 if self.state.metadata.info.info().private {
                     warn!(
@@ -2717,7 +2857,15 @@ enum Next {
     /// than its own round trip and is its to join or cut. `None` when only
     /// an event can change the answer. See CLAIMS.md, "When a refused peer
     /// asks again".
-    Wait { retry_at: Option<Instant> },
+    ///
+    /// `own_chunk`: whether the first of these can. For a peer that found nothing to take at
+    /// all it cannot, and with the buffer full that is every peer after every chunk. What it
+    /// can still tell such a peer is that the reader has gone on: nothing else does when a
+    /// lookahead merely moves along with its reader.
+    Wait {
+        retry_at: Option<Instant>,
+        own_chunk: bool,
+    },
 }
 
 /// How long an idle request loop waits before asking again with nothing
@@ -3049,14 +3197,21 @@ impl PeerHandler {
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
                 let paced = self.state.shared.options.peer_paced_requests;
+                let (sooner, swarm_speed, equal_peers, chunk_time) = if paced {
+                    self.state.place_in_swarm(live)
+                } else {
+                    Default::default()
+                };
+                let ranges = self.state.shared.streams.ask_ranges(&self.state.lengths);
+                let in_chunks = ranges.is_some();
                 pieces.set_ask_hints(AskHints {
-                    ranges: self.state.shared.streams.ask_ranges(&self.state.lengths),
+                    ranges,
                     find_culprit: !self.state.shared.streams.trusted(),
-                    skip_chunks: if paced {
-                        self.state.chunks_to_skip(live)
-                    } else {
-                        0
-                    },
+                    sooner,
+                    swarm_speed,
+                    equal_peers: paced.then_some(equal_peers),
+                    chunk_time,
+                    queued: u32::try_from(live.requested_inflight_count()).unwrap_or(u32::MAX),
                     claims_per_peer: paced.then(|| {
                         live.paced_window()
                             .div_ceil(piece_tracker::CLAIM_CHUNKS as usize)
@@ -3074,7 +3229,14 @@ impl PeerHandler {
                     peer: self.addr,
                     connection: self.connection,
                     peer_avg_time: self.counters.average_piece_download_time(),
-                    last_latency: live.last_latency(),
+                    // What a chunk asked for now would take, behind those already asked for.
+                    // Not what the last one took: that was behind the queue of its time, and a
+                    // quick peer with its queue gone is the one to fetch what a reader waits for.
+                    last_latency: if paced {
+                        live.time_for_one_more().or(live.last_latency())
+                    } else {
+                        live.last_latency()
+                    },
                     // The one reading of the clock on this path; see
                     // `AcquireRequest::now`.
                     now: std::time::Instant::now(),
@@ -3117,8 +3279,14 @@ impl PeerHandler {
                         steal_info = Some((from_peer, piece));
                         Ok(Some(Next::Share(piece, chunks, Order::Forward)))
                     }
-                    AcquireResult::NoneAvailable { retry_at }
-                    | AcquireResult::Crowded { retry_at } => Ok(Some(Next::Wait { retry_at })),
+                    AcquireResult::NoneAvailable { retry_at } => Ok(Some(Next::Wait {
+                        retry_at,
+                        own_chunk: !in_chunks,
+                    })),
+                    AcquireResult::Crowded { retry_at } => Ok(Some(Next::Wait {
+                        retry_at,
+                        own_chunk: true,
+                    })),
                 };
                 pool_changed = pieces.take_pool_changed();
                 // This connection's own requests, so under its own entry: what it
@@ -3370,9 +3538,13 @@ impl PeerHandler {
             // the wait is not a wake-up missed.
             let slots = self.request_slots_changed();
             let slot_freed = slots.as_ref().map(|notify| notify.notified());
+            let lookahead_ends = self.state.shared.streams.lookahead_ends();
             let (next, claimed, order) = match self.acquire_next_piece(Ask::Anything)? {
                 Some(Next::Share(next, claimed, order)) => (next, claimed, order),
-                Some(Next::Wait { retry_at }) => {
+                Some(Next::Wait {
+                    retry_at,
+                    own_chunk,
+                }) => {
                     // Refused everywhere, for now. Four things change the
                     // answer, and the loop waits for whichever comes first:
                     // a chunk of its own landing, which frees a request
@@ -3392,10 +3564,19 @@ impl PeerHandler {
                     // No slot notify is a peer the live table does not
                     // hold right now (the e2e tests reach here between
                     // states): the other two wake-ups still apply.
-                    let freed = async move {
-                        match slot_freed {
-                            Some(freed) => freed.await,
-                            None => std::future::pending::<()>().await,
+                    let freed = async {
+                        let (Some(freed), Some(slots)) = (slot_freed, slots.as_ref()) else {
+                            return std::future::pending::<()>().await;
+                        };
+                        freed.await;
+                        loop {
+                            let next = slots.notified();
+                            if own_chunk
+                                || self.state.shared.streams.lookahead_ends() != lookahead_ends
+                            {
+                                return;
+                            }
+                            next.await;
                         }
                     };
                     let retry = async move {
@@ -4302,7 +4483,7 @@ impl PeerHandler {
                 } else {
                     request_window
                 };
-                let room = room.min(window / 16).max(1);
+                let room = room.min(window / peer::REFILL_PART).max(1);
                 live.requested_inflight_count() + room <= window
             })
             .unwrap_or(false)

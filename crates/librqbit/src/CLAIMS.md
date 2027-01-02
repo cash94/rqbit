@@ -194,9 +194,47 @@ not 32 MiB. That changes what is worth asking for, and the ask carries it in
 - **In order.** A second copy goes to the claim the reader reaches first, not to the one
   with the most missing; it is asked for from the other end (`Order::Backward`), and a
   chunk either holder delivers is cancelled at the rest.
-- **Slow peers further in** (`skip_chunks`). The reader waits for the claims in front of
-  it one after another, so one with a peer that takes a second over it is a second's
-  wait however fast the rest are.
+- **Late peers further in** (`sooner`, `swarm_speed`). The reader waits for the chunks in
+  front of it one after another, so one with a peer that gets to it a second later than
+  the others is a second's wait however fast they are. A peer starts on its share once it
+  has sent what it is already asked for, and is sent as far in as the others get by then,
+  each of them counted by its own round trip and speed. (Counted as the whole swarm being
+  as quick as its quickest peer, everybody left the start of the lookahead to that one.)
+  What it leaves is for a peer that is sooner. With every queue full there is none, so
+  what was left for a while is left by less and less (`PATIENCE`): otherwise the chunks
+  next to the reader are everybody's to leave and nobody's to fetch.
+- **Small shares near the reader** (`equal_peers`, `queued`). Claims of sixteen chunks
+  have the first peers after a seek fetch 256 KiB each, the reader waiting for the end of
+  the first with everybody else done with theirs. A share ends about when the swarm gets
+  there: a chunk for every peer at first, and whole claims further in. What a share
+  leaves of a claim stays in the pool.
+- **A copy only from a peer that would be sooner** (`last_latency`). With paced requests
+  it is the time a chunk asked for now takes behind the peer's whole queue. The latency of
+  its last chunk alone, right after a seek, is a bare round trip, and every peer then
+  asked for copies of chunks that were about to land.
+  Nor is it the longer of the two: with its queue taken back by the seek a quick peer
+  went on being priced behind that queue, and watched a slow one hold up the reader.
+- **A peer is as late as it was lately** (`RequestPacer::late`). Real peers send a burst
+  and then hold back; by round trip and chunk time alone such a peer belongs next to the
+  reader. What a chunk took beyond its estimate, arrived or taken back, is added to the
+  next ones and forgotten by a sixteenth with every chunk. On a public torrent the slowest
+  of a dozen seeks went from 1.1 s to 0.4 s with this and the above.
+- **No copies far from the reader** (`COPY_WITHIN`). The head of the lookahead is its first
+  incomplete pieces, and with the buffer full those are at its far end. Idle peers looked
+  there for a claim to copy after every chunk that landed, a quarter of the processor time
+  of a playing film. For the same reason a peer that found nothing at all to take does not
+  ask again because a chunk of its own landed, unless a lookahead has moved since
+  (`Next::Wait::own_chunk`).
+- **A copy past the head of what will be late** (`late_claim`). The head is two pieces: 8 MiB
+  of one torrent, 512 KiB of another. With small pieces and a few fast peers the lookahead
+  was all there but for the claims of slow ones, and the reader waited for them one by one.
+  A peer with nothing else to take copies the nearest claim due after the reader gets to it,
+  if it would itself be sooner.
+- **Shares grow with the distance** (`SHARES_GROW_OVER`), whoever asks. A look through a
+  lookahead of two hundred pieces for every chunk of it held the torrent's lock for a sixth
+  of a second after a seek.
+- **A slow peer's place is traded** (`trade_slowest`). With the connected-peer cap full and
+  everybody busy, the peer much slower than the rest goes, and one not tried yet comes.
 - **Every piece of the lookahead split** (`set_split_pieces`), with only the head open
   to second copies. Which pieces may be *split* and which may be *copied* are separate
   depths now.
